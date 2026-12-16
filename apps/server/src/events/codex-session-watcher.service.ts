@@ -41,10 +41,20 @@ interface Cursor extends FileState {
 interface Baseline {
   identity: string;
   size: number;
+  mtimeMs: number;
+  ctimeMs: number;
   skip: boolean;
 }
 
 const fileIdentity = (stats: Stats): string => `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
+
+const snapshot = (stats: Stats, skip: boolean): Baseline => ({
+  identity: fileIdentity(stats), size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, skip,
+});
+
+const unchangedHistory = (baseline: Baseline | undefined, stats: Stats, identity = fileIdentity(stats)): boolean =>
+  Boolean(baseline?.skip && baseline.identity === identity && baseline.size === stats.size
+    && baseline.mtimeMs === stats.mtimeMs && baseline.ctimeMs === stats.ctimeMs);
 
 const filesystemErrorCode = (error: unknown): string => {
   if (!error || typeof error !== 'object' || !('code' in error)) return '';
@@ -110,7 +120,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
         if (!path) continue;
         try {
           const stats = statSync(path);
-          this.baselines.set(path, { size: stats.size, identity: fileIdentity(stats), skip: true });
+          this.baselines.set(path, snapshot(stats, true));
         } catch (error) {
           this.warnDiscoveryFailure('inspect file', error);
         }
@@ -134,13 +144,13 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
       // Reuse the initial enumeration. Only a live rule switch needs a
       // synchronous snapshot so appends immediately after save remain visible.
       if (!ready && !changed && !this.files.has(path)) {
-        this.baselines.set(path, { size: stats.size, identity: fileIdentity(stats), skip: stats.mtimeMs < cutoff - MTIME_TOLERANCE_MS });
+        this.baselines.set(path, snapshot(stats, stats.mtimeMs < cutoff - MTIME_TOLERANCE_MS));
         this.reportFiles();
       }
       const baseline = this.baselines.get(path);
       // Cold histories need no reads until resumed. The frozen boundary still
       // lets us restore context and recognize a split line on the next append.
-      if (baseline?.skip && stats.size === baseline.size && baseline.identity === fileIdentity(stats)) return;
+      if (unchangedHistory(baseline, stats)) return;
       if (baseline) this.enqueue(path, true);
       else this.changed(path);
     });
@@ -224,6 +234,10 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
       const stats = await file.stat();
       const size = Math.min(stats.size, readLimit ?? stats.size);
       const identity = fileIdentity(stats);
+      const baseline = this.baselines.get(path);
+      // Native change events can describe writes that predate enumeration.
+      // Preserve the byte boundary and defer reading until the file changes.
+      if (unchangedHistory(baseline, stats, identity)) return;
       const previous = this.files.get(path);
       let reset = !previous || previous.identity !== identity || size < previous.offset;
       let head: Buffer | undefined;
@@ -254,7 +268,6 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
         }
       }
       let checkpoint: { offset: number; digest: string } | undefined;
-      const baseline = this.baselines.get(path);
       const startupEnd = baseline && baseline.identity === identity && baseline.size <= size ? baseline.size : 0;
       const skipThrough = baseline?.skip ? startupEnd : 0;
       const cutoff = Math.max(this.cutoff, this.source.baselineAt ?? 0);

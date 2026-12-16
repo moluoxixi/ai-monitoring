@@ -236,6 +236,11 @@ describe('Built-in session rules', () => {
       expect(codex?.files).toBe(1);
       expect(codex?.lastReadAt).toBeUndefined();
     });
+    // A native change notification can arrive after enumeration even when
+    // nothing has been appended since the file was first observed.
+    await (watcher as CodexSessionWatcherService).syncFile(path);
+    expect(sources.catalog().sources.find(s => s.id === 'codex')?.lastReadAt).toBeUndefined();
+    expect(ingest).not.toHaveBeenCalled();
     appendFileSync(path, lines(done('new')));
     await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
     expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
