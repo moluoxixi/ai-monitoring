@@ -63,6 +63,38 @@ function setup() {
 }
 
 describe('custom session file sources', () => {
+  it('seeds already present records even when their file clock is ahead of the process clock', async () => {
+    const { root, add, watcher, database } = setup();
+    const file = join(root, 'stream.jsonl');
+    writeFileSync(file, '{"sessionId":"s"}\n{"id":"old","done":true}\n');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 60_000);
+    let id: string;
+    try { id = add({}, true); } finally { clock.mockRestore(); }
+    watcher.onModuleInit();
+    await watcher.readyFor(id);
+    expect(database.stats()).toMatchObject({ events: 0, pending: 0 });
+    appendFileSync(file, '{"id":"new","done":true}\n');
+    await wait(() => expect(database.stats()).toMatchObject({ events: 1, pending: 1 }));
+    expect(database.listEvents()[0]?.metadata.turn_id).toBe('new');
+  });
+
+  it('recovers new offline files after an empty initial scan even if the process clock was ahead', async () => {
+    const { root, add, watcher, database, config, ingestion, channels } = setup();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    let id: string;
+    try { id = add(); } finally { clock.mockRestore(); }
+    watcher.onModuleInit();
+    await watcher.readyFor(id);
+    await watcher.onModuleDestroy();
+    writeFileSync(join(root, 'offline.jsonl'), '{"sessionId":"s","id":"offline","done":true}\n');
+    const restart = new CustomSessionWatcherService(new SessionSourcesService(config), database, channels, ingestion);
+    restart.onModuleInit();
+    try {
+      await restart.readyFor(id);
+      expect(database.listEvents().map(event => event.metadata.turn_id)).toEqual(['offline']);
+    } finally { await restart.onModuleDestroy(); }
+  });
+
   it('captures an append and snapshot replacement immediately after the save barrier', async () => {
     const { root, add, status, database, watcher } = setup();
     const log = join(root, 'turns.jsonl');

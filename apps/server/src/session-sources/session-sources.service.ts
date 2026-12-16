@@ -136,7 +136,8 @@ export class SessionSourcesService {
       && isDeepStrictEqual({ ...previous.rule, name: candidate.rule.name }, candidate.rule);
     const source: SessionSource = {
       ...candidate, revision: (previous?.revision ?? 0) + 1,
-      baselineAt: unchanged ? previous.baselineAt : Date.now(),
+      baselineAt: unchanged ? previous.baselineAt : candidate.rule.preset === 'custom'
+        ? Math.max(Date.now(), (previous?.baselineAt ?? 0) + 1) : Date.now(),
     };
     const next = new Map(this.sources).set(id, source);
     this.persist([...next.values()]);

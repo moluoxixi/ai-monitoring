@@ -704,6 +704,7 @@ Apply this contract when changing the dashboard rule editor, session source API,
 - Register sources before opening SQLite so first install can be distinguished from a preexisting database. Default to Codex on new installs and honor explicit opt-ins. Commit the revision by atomic rename before publishing it to readers.
 - A portable rule cannot grant filesystem access. Bind `rootId` to the exact canonical path from `AIMONITOR_SESSION_ROOTS`, a matching built-in root, or a confirmed local picker. Recheck the open file and the current reader generation before writing.
 - A custom source has a server-issued `custom-<uuid>` key, no reply route and external delivery off by default. Do not accept this identity from HTTP event producers. Preview samples must stay out of the database, configuration and logs.
+- Track the initial enumeration by source and rule signature in SQLite, including empty roots. File creation time and the service clock can disagree on Windows. Test positive and negative clock skew before publishing.
 - Commit custom event identity, outbox and cursor together. Only checkpoint Codex after successful ingestion with no pending turn. Replaying a turn cannot enqueue another delivery. Never infer completion from silence.
 
 ### Validation & Error Matrix

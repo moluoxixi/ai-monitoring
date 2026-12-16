@@ -82,6 +82,19 @@ export class DatabaseService implements OnModuleDestroy {
     `).get(client, file) as SessionFileCursor | undefined;
   }
 
+  // Even an empty directory has an initial scan. Record it separately so a
+  // new file found after a restart can be distinguished from old history.
+  hasSessionBaseline(client: string, signature: string): boolean {
+    return Boolean(this.db.prepare(
+      'SELECT 1 FROM session_source_baselines WHERE client = ? AND signature = ?',
+    ).get(client, signature));
+  }
+
+  finishSessionBaseline(client: string, signature: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO session_source_baselines (client, signature) VALUES (?, ?)')
+      .run(client, signature);
+  }
+
   /** Baselines, event inserts, outbox rows and cursor advancement share one transaction.
    * Only fingerprints are retained for historical turns. No sample text is stored. */
   commitSessionFile(
@@ -562,6 +575,9 @@ export class DatabaseService implements OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_events_client ON events(client);
       CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
+      CREATE TABLE IF NOT EXISTS session_source_baselines (
+        client TEXT PRIMARY KEY, signature TEXT NOT NULL
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS session_file_cursors (
         client TEXT NOT NULL, file TEXT NOT NULL, signature TEXT NOT NULL, identity TEXT NOT NULL,
         offset INTEGER NOT NULL, baseline INTEGER NOT NULL, digest TEXT NOT NULL,

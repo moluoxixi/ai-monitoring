@@ -28,6 +28,7 @@ const signature = ({ rule, baselineAt }: SessionSource): string => {
 interface Reader {
   source: SessionSource;
   signature: string;
+  seeding: boolean;
   files: Map<string, Job>;
   initial: Set<Job>;
   waiters: Set<() => void>;
@@ -180,7 +181,17 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
 
   private settle(reader: Reader, job?: Job): void {
     if (job) reader.initial.delete(job);
-    if (!reader.initial.size) for (const wake of reader.waiters) wake();
+    if (reader.initial.size) return;
+    const root = this.roots.get(reader.source.rule.root);
+    if (reader.seeding && root?.ready && root.readers.includes(reader)) {
+      try {
+        this.database.finishSessionBaseline(reader.source.id, reader.signature);
+        reader.seeding = false;
+      } catch {
+        this.sources.report(reader.source.id, { diagnostic: '无法保存扫描进度，请检查数据目录' });
+      }
+    }
+    for (const wake of reader.waiters) wake();
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -196,7 +207,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
     for (const source of this.sources.list()) {
       if (!source.enabled || source.rule.preset !== 'custom') continue;
       const readers = next.get(source.rule.root) ?? [];
-      readers.push({ source, signature: signature(source), files: new Map(), initial: new Set(), waiters: new Set() });
+      readers.push({ source, signature: signature(source), seeding: false, files: new Map(), initial: new Set(), waiters: new Set() });
       next.set(source.rule.root, readers);
     }
     for (const [path, root] of this.roots) {
@@ -224,6 +235,9 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   }
 
   private start(path: string, readers: Reader[]): void {
+    for (const reader of readers) {
+      reader.seeding = !this.database.hasSessionBaseline(reader.source.id, reader.signature);
+    }
     const recursive = readers.some(({ source }) => source.rule.pattern.startsWith('**/'));
     const watcher = watch(path, {
       followSymlinks: false,
@@ -257,6 +271,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   }
 
   private stop(root: Root): void {
+    root.ready = false;
     for (const reader of root.readers) {
       for (const job of reader.files.values()) {
         clearTimeout(job.retry);
@@ -288,8 +303,9 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
       if (!matchesFile(source.rule, name)) continue;
       let job = reader.files.get(path);
       if (!job) {
-        // Bytes written after the first observation, including half lines, are live.
-        const existed = !root.ready && (!source.baselineAt || Math.floor(stats.birthtimeMs) <= source.baselineAt);
+        // NTFS creation times can lead Date.now(). Use the initial enumeration
+        // boundary, not the clocks, to suppress pre-existing terminal records.
+        const existed = !root.ready && reader.seeding;
         job = { reader, path, key: digest(name), baseline: existed ? stats.size : 0, retries: 0 };
         reader.files.set(path, job);
         if (!root.ready) reader.initial.add(job);
