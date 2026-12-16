@@ -24,13 +24,14 @@ export class ExtensionsController {
     const settings = this.settings.snapshot();
     const configurableExtensions = this.extensions.configurableKeys(snapshot);
     const visibleExtensions = this.extensions.effectiveVisibleKeys(snapshot, settings);
+    const counts = this.database.countEventsByClient();
     return {
       channels: channelData,
       extensions: this.extensions.cards(snapshot.platforms).map((definition) => ({
         ...this.card(definition, settings.monitorVerification[definition.key]),
-        event_count: this.database.countEvents(definition.key),
+        event_count: counts.get(definition.key) ?? 0,
       })),
-      visibleEventCount: visibleExtensions.reduce((total, key) => total + this.database.countEvents(key), 0),
+      visibleEventCount: visibleExtensions.reduce((total, key) => total + (counts.get(key) ?? 0), 0),
       configurableExtensions,
       visibleExtensions,
       scanScope: snapshot.scanScope,

@@ -148,6 +148,7 @@ const setAutostart = async (enabled: boolean) => {
           @bind="bindChannel"
           @unbind="unbindChannel"
           @scan="scanExtensions"
+          @sources-changed="refresh(true)"
           @save-preferences="saveExtensionPreferences"
           @save-notification-settings="saveNotificationSettings"
           @set-autostart="setAutostart"

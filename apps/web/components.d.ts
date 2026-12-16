@@ -27,6 +27,7 @@ declare module 'vue' {
     ElInputNumber: typeof import('element-plus/es')['ElInputNumber']
     ElLink: typeof import('element-plus/es')['ElLink']
     ElOption: typeof import('element-plus/es')['ElOption']
+    ElOptionGroup: typeof import('element-plus/es')['ElOptionGroup']
     ElPopover: typeof import('element-plus/es')['ElPopover']
     ElRadioButton: typeof import('element-plus/es')['ElRadioButton']
     ElRadioGroup: typeof import('element-plus/es')['ElRadioGroup']
@@ -38,6 +39,7 @@ declare module 'vue' {
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     ExtensionPanel: typeof import('./src/components/extensions/ExtensionPanel.vue')['default']
     MessageFeed: typeof import('./src/components/overview/MessageFeed.vue')['default']
+    SessionSample: typeof import('./src/components/extensions/SessionSample.vue')['default']
     TaskDetailDialog: typeof import('./src/components/overview/TaskDetailDialog.vue')['default']
   }
   export interface GlobalDirectives {

@@ -42,6 +42,8 @@ export interface DeliveryRow {
   reply_expires_at?: string | null;
   source: string;
   client: string;
+  /** Registered custom label for the worker only. Never read this from event metadata. */
+  client_label?: string;
   kind: string;
   status: string;
   title: string;

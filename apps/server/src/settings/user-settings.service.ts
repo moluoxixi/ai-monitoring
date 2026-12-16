@@ -16,11 +16,6 @@ import {
   type UserSettingsSnapshot,
 } from './user-settings.types';
 
-const DEFAULT_VISIBLE_EXTENSIONS = [
-  'codex-cli', 'codex-desktop', 'claude-cli', 'claude-desktop',
-  'qoder-cli', 'qoder-desktop', 'qoder-quest', 'hermes-cli', 'hermes-desktop', 'cursor-cli', 'cursor-desktop',
-];
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -57,6 +52,7 @@ export class UserSettingsService {
   snapshot(): UserSettingsSnapshot {
     return {
       ...cloneDocument(this.document),
+      ...(!this.hasVisiblePreference ? { visibleExtensions: this.defaultVisibleExtensions() } : {}),
       hasVisiblePreference: this.hasVisiblePreference,
     };
   }
@@ -106,7 +102,10 @@ export class UserSettingsService {
     const normalizedKey = extensionKey.trim().toLowerCase();
     const key = this.extensions.resolve(normalizedKey);
     const source = verificationSource.trim().toLowerCase();
-    if (!key || !source || !Number.isFinite(Date.parse(verifiedAt))) return;
+    if (key === 'other' || !source || !Number.isFinite(Date.parse(verifiedAt))) return;
+    // A burst of completions is still one verification of the same adapter.
+    // Avoid a synchronous settings-file replacement for every observed turn.
+    if (this.document.monitorVerification[key]?.verificationSource === source) return;
     const previous = this.document;
     this.document = {
       ...this.document,
@@ -124,7 +123,7 @@ export class UserSettingsService {
   }
 
   defaultVisibleExtensions(): string[] {
-    return [...DEFAULT_VISIBLE_EXTENSIONS];
+    return this.extensions.configurableKeys();
   }
 
   private load(): { document: UserSettingsDocument; hasVisiblePreference: boolean; migrated: boolean } {

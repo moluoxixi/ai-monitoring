@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$ConfigureHooks,
+    [switch]$InstallPython,
     [string]$Python = "",
     [string]$VenvPath = ".venv"
 )
@@ -9,33 +10,36 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-if ($Python) {
-    $PythonCommand = $Python
-    $PythonArguments = @()
-} elseif (Get-Command py -ErrorAction SilentlyContinue) {
-    $PythonCommand = "py"
-    $PythonArguments = @("-3.12")
-} else {
-    $PythonCommand = "python"
-    $PythonArguments = @()
-}
+# The session file reader and web dashboard run entirely on Node.
+if ($ConfigureHooks -or $InstallPython -or $Python -or $PSBoundParameters.ContainsKey('VenvPath')) {
+    if ($Python) {
+        $PythonCommand = $Python
+        $PythonArguments = @()
+    } elseif (Get-Command py -ErrorAction SilentlyContinue) {
+        $PythonCommand = "py"
+        $PythonArguments = @("-3.12")
+    } else {
+        $PythonCommand = "python"
+        $PythonArguments = @()
+    }
 
-& $PythonCommand @PythonArguments -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
-if ($LASTEXITCODE -ne 0) { throw "Python 3.12 or newer is required. Install Python 3.12 or pass -Python with its executable path." }
+    & $PythonCommand @PythonArguments -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
+    if ($LASTEXITCODE -ne 0) { throw "Python 3.12 or newer is required. Install Python 3.12 or pass -Python with its executable path." }
 
-& $PythonCommand @PythonArguments -m venv $VenvPath
-if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment at $VenvPath." }
-$VenvPython = if ([IO.Path]::IsPathRooted($VenvPath)) {
-    Join-Path $VenvPath "Scripts\python.exe"
-} else {
-    Join-Path $Root (Join-Path $VenvPath "Scripts\python.exe")
+    & $PythonCommand @PythonArguments -m venv $VenvPath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment at $VenvPath." }
+    $VenvPython = if ([IO.Path]::IsPathRooted($VenvPath)) {
+        Join-Path $VenvPath "Scripts\python.exe"
+    } else {
+        Join-Path $Root (Join-Path $VenvPath "Scripts\python.exe")
+    }
+    $VenvPython = [IO.Path]::GetFullPath($VenvPython)
+    if (-not (Test-Path $VenvPython)) { throw "Virtual environment was not created: $VenvPython" }
+    & $VenvPython -m pip install --upgrade pip
+    if ($LASTEXITCODE -ne 0) { throw "Failed to upgrade pip in $VenvPath." }
+    & $VenvPython -m pip install --editable .
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install AI Monitor dependencies." }
 }
-$VenvPython = [IO.Path]::GetFullPath($VenvPython)
-if (-not (Test-Path $VenvPython)) { throw "Virtual environment was not created: $VenvPython" }
-& $VenvPython -m pip install --upgrade pip
-if ($LASTEXITCODE -ne 0) { throw "Failed to upgrade pip in $VenvPath." }
-& $VenvPython -m pip install --editable .
-if ($LASTEXITCODE -ne 0) { throw "Failed to install AI Monitor dependencies." }
 
 if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
     throw "Node.js 20 or newer is required to run the NestJS service and Vue dashboard."

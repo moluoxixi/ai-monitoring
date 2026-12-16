@@ -1,15 +1,17 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Optional, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { watch, type FSWatcher } from 'chokidar';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
-import type { NormalizedEvent } from '../database/database.types';
 import { EventIngestionService } from './event-ingestion.service';
-import { scopedSourceEventId } from './event-normalizer';
-import { recordValue } from '../utils/event-record';
-import { sanitizeFailureMessage, summarizeTask, truncateTail } from '../utils/event-text';
+import { parseClaudeDesktopTranscriptLine } from './claude-desktop-parser';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
+import { readSessionFileSync } from '../session-sources/safe-file';
+import { BuiltinSessionSource } from './builtin-session-source';
+import { sessionRecord } from './session-record';
+export { claudeDesktopTerminalEventId, parseClaudeDesktopTranscriptLine, type ClaudeDesktopTranscriptResult } from './claude-desktop-parser';
 
 interface TranscriptFileState {
   offset: number;
@@ -22,239 +24,56 @@ interface TranscriptFileState {
   prefixDigest: string;
 }
 
-const contentText = (value: unknown): string => {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n');
-  if (value === null || typeof value !== 'object') return '';
-  const record = recordValue(value);
-  if (record.type === 'text' && typeof record.text === 'string') return record.text;
-  // Traverse only known transcript containers; arbitrary fields such as
-  // private thinking payloads must not become notification content.
-  for (const key of ['content', 'text', 'message']) {
-    const text = contentText(record[key]);
-    if (text) return text;
-  }
-  return '';
-};
-
-const textValue = (value: unknown, limit = 24_000): string => {
-  const text = contentText(value).replace(/\s+/g, ' ').trim();
-  return text ? truncateTail(text, limit) : '';
-};
-
-const isSyntheticUserRecord = (item: Record<string, unknown>): boolean =>
-  item.tool_use_result !== undefined
-  || item.parent_tool_use_id !== undefined
-  || item.isReplay === true
-  || item.is_replay === true
-  || item.isSynthetic === true
-  || item.is_synthetic === true;
-
-export interface ClaudeDesktopTranscriptResult {
-  sessionId: string;
-  taskSummary: string;
-  answerSource: string;
-  desktopTranscript: boolean;
-  cwd: string;
-  suppressProvisional?: boolean;
-  terminalIdentity?: string;
-  terminalTimestampMs?: number;
-  event?: NormalizedEvent;
-}
-
-export const claudeDesktopTerminalEventId = (
-  kind: 'assistant' | 'system',
-  stableId: string,
-  status: 'completed' | 'failed',
-): string => `claude-desktop:${kind}:${stableId}:${status}`;
-
-const transcriptTimestampMs = (value: unknown): number | undefined => {
-  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
-  const parsed = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
-};
-
-export const parseClaudeDesktopTranscriptLine = (
-  line: string,
-  currentSessionId = '',
-  currentTaskSummary = '',
-  currentAnswerSource = '',
-  currentDesktopTranscript = false,
-  currentCwd = '',
-): ClaudeDesktopTranscriptResult => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return {
-      sessionId: currentSessionId,
-      taskSummary: currentTaskSummary,
-      answerSource: currentAnswerSource,
-      desktopTranscript: currentDesktopTranscript,
-      cwd: currentCwd,
-    };
-  }
-  const item = recordValue(raw);
-  const sidechain = item.isSidechain === true;
-  const desktopTranscript = currentDesktopTranscript
-    || (!sidechain && item.entrypoint === 'claude-desktop-3p');
-  const sessionId = String(item.sessionId || item.session_id || currentSessionId);
-  const cwd = typeof item.cwd === 'string' && item.cwd.trim() ? item.cwd.trim() : currentCwd;
-  if (!desktopTranscript || sidechain) {
-    return { sessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, desktopTranscript, cwd };
-  }
-
-  if (item.type === 'user') {
-    const message = recordValue(item.message);
-    const origin = recordValue(item.origin);
-    const promptContent = !Array.isArray(message.content)
-      || message.content.some((part) => recordValue(part).type === 'text');
-    const humanPrompt = message.role === 'user'
-      && !isSyntheticUserRecord(item)
-      && (origin.kind === 'human' || origin.kind === undefined)
-      && promptContent;
-    const summary = humanPrompt ? summarizeTask(textValue(message.content, 2_000)) : '';
-    if (!summary) {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, desktopTranscript, cwd };
-    }
-    return {
-      sessionId,
-      taskSummary: summary,
-      answerSource: '',
-      desktopTranscript,
-      cwd,
-      suppressProvisional: Boolean(sessionId),
-    };
-  }
-
-  if (item.type === 'assistant') {
-    const message = recordValue(item.message);
-    if (message.role !== 'assistant') {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, desktopTranscript, cwd };
-    }
-    const answer = textValue(message.content) || currentAnswerSource;
-    if (String(message.stop_reason || '').toLowerCase() !== 'end_turn') {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: answer, desktopTranscript, cwd };
-    }
-    if (!answer) {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: '', desktopTranscript, cwd };
-    }
-    const turnId = String(message.id || item.uuid || '');
-    const terminalIdentity = turnId
-      ? claudeDesktopTerminalEventId('assistant', turnId, 'completed')
-      : '';
-    if (!sessionId || !turnId) {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: answer, desktopTranscript, cwd };
-    }
-    return {
-      sessionId,
-      taskSummary: currentTaskSummary,
-      answerSource: answer,
-      desktopTranscript,
-      cwd,
-      terminalIdentity,
-      terminalTimestampMs: transcriptTimestampMs(item.timestamp),
-      event: {
-        source_event_id: scopedSourceEventId('claude-desktop', 'claude-desktop', terminalIdentity),
-        source: 'claude-desktop',
-        client: 'claude-desktop',
-        kind: 'assistant',
-        status: 'completed',
-        title: 'Claude Desktop task completed',
-        message: 'Claude Desktop task completed',
-        error_code: null,
-        metadata: {
-          session_id: sessionId,
-          turn_id: turnId,
-          ...(cwd ? { cwd } : {}),
-          ...(currentTaskSummary ? { task_summary: currentTaskSummary } : {}),
-          ...(answer ? { answer_source: answer } : {}),
-        },
-      },
-    };
-  }
-
-  if (item.type === 'system' && item.subtype === 'api_error') {
-    const error = recordValue(item.error);
-    const failureMessage = sanitizeFailureMessage(textValue(error.message || item.error), true);
-    const turnId = String(item.uuid || '');
-    const terminalIdentity = turnId
-      ? claudeDesktopTerminalEventId('system', turnId, 'failed')
-      : '';
-    if (!sessionId || !turnId) {
-      return { sessionId, taskSummary: currentTaskSummary, answerSource: '', desktopTranscript, cwd };
-    }
-    return {
-      sessionId,
-      taskSummary: currentTaskSummary,
-      answerSource: '',
-      desktopTranscript,
-      cwd,
-      terminalIdentity,
-      terminalTimestampMs: transcriptTimestampMs(item.timestamp),
-      event: {
-        source_event_id: scopedSourceEventId('claude-desktop', 'claude-desktop', terminalIdentity),
-        source: 'claude-desktop',
-        client: 'claude-desktop',
-        kind: 'api_error',
-        status: 'failed',
-        title: 'Claude Desktop task failed',
-        message: failureMessage || 'Claude Desktop task failed',
-        error_code: 'claude_desktop_api_error',
-        metadata: {
-          session_id: sessionId,
-          turn_id: turnId,
-          ...(cwd ? { cwd } : {}),
-          ...(currentTaskSummary ? { task_summary: currentTaskSummary } : {}),
-          ...(failureMessage ? { failure_message: failureMessage } : {}),
-        },
-      },
-    };
-  }
-
-  return { sessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, desktopTranscript, cwd };
-};
-
 @Injectable()
 export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ClaudeDesktopTranscriptWatcherService.name);
   private readonly transcriptFiles = new Map<string, TranscriptFileState>();
   private readonly startupTranscriptFiles = new Map<string, number>();
   private readonly seenTerminalIds = new Set<string>();
-  private readonly watchedRoots = new Set<string>();
-  private readonly watchers: FSWatcher[] = [];
+  private readonly source: BuiltinSessionSource;
+  private watcher?: FSWatcher;
   private queue = Promise.resolve();
   private discoveryTimer: NodeJS.Timeout | null = null;
 
   constructor(
-    private readonly config: AppConfigService,
+    config: AppConfigService,
     private readonly channels: ChannelsService,
     private readonly ingestion: EventIngestionService,
-  ) {}
+    @Optional() sources?: SessionSourcesService,
+  ) {
+    this.source = new BuiltinSessionSource('claude-desktop', config.claudeDesktopTranscriptsPath, sources);
+  }
 
   onModuleInit(): void {
-    this.discoverRoots();
-    this.discoveryTimer = setInterval(() => this.discoverRoots(), 2_000);
+    this.source.bind(() => {
+      this.stop();
+      if (!this.source.enabled) return;
+      this.watchRoot();
+      this.discoveryTimer = setInterval(() => this.watchRoot(), 2_000);
+    });
+  }
+
+  private stop(): void {
+    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
+    const closing = this.watcher?.close();
+    this.watcher = undefined;
+    if (closing) this.queue = this.queue.then(() => closing);
+    this.transcriptFiles.clear();
+    this.startupTranscriptFiles.clear();
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
-    await Promise.all(this.watchers.map((watcher) => watcher.close()));
+    this.source.destroy();
+    this.stop();
     await this.queue;
   }
 
-  private discoverRoots(): void {
-    this.watchRoot(this.config.claudeDesktopTranscriptsPath);
-  }
-
-  private watchRoot(root: string): void {
-    if (!root || !existsSync(root)) return;
+  private watchRoot(): void {
+    const { root, generation } = this.source;
+    if (this.watcher || !root || !existsSync(root)) return;
     const resolved = resolve(root);
-    const normalized = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    const key = `transcript:${normalized}`;
-    if (this.watchedRoots.has(key)) return;
-    const predicate = (path: string): boolean => extname(path).toLowerCase() === '.jsonl'
-      && !path.toLowerCase().endsWith('audit.jsonl');
+    const predicate = (path: string): boolean => generation === this.source.generation
+      && this.source.accepts(path) && !path.toLowerCase().endsWith('audit.jsonl');
     this.captureStartupFiles(resolved, predicate).forEach((path) => {
       try {
         this.startupTranscriptFiles.set(path, statSync(path).size);
@@ -262,9 +81,12 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
         // Chokidar will treat files that disappear during discovery normally.
       }
     });
+    this.source.report({ files: this.startupTranscriptFiles.size });
     const watcher = watch(resolved, {
+      followSymlinks: false,
+      depth: this.source.recursive ? undefined : 0,
       ignoreInitial: false,
-      ignored: (path, stats) => Boolean(stats?.isFile()) && !predicate(path),
+      ignored: (path, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile() && !predicate(path))),
       awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 50 },
     });
     watcher.on('add', (path) => this.addFile(path, predicate));
@@ -272,13 +94,15 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
       if (predicate(path)) this.enqueue(path);
     });
     watcher.on('unlink', (path) => {
+      if (generation !== this.source.generation) return;
       this.transcriptFiles.delete(path);
+      this.startupTranscriptFiles.delete(path);
+      this.source.report({ files: this.transcriptFiles.size + this.startupTranscriptFiles.size });
     });
     watcher.on('error', (error) => this.logger.warn(
       `Claude Desktop transcript watcher failed: ${error instanceof Error ? error.message : String(error)}`,
     ));
-    this.watchedRoots.add(key);
-    this.watchers.push(watcher);
+    this.watcher = watcher;
   }
 
   private addFile(path: string, predicate: (path: string) => boolean): void {
@@ -300,13 +124,18 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
       ? this.seedStartupFile(path, startupSize, birthtimeMs)
       : this.emptyFileState(birthtimeMs);
     this.transcriptFiles.set(path, state);
+    this.source.report({ files: this.transcriptFiles.size + this.startupTranscriptFiles.size });
     if (size > state.offset) {
       this.enqueue(path);
     }
   }
 
   private enqueue(path: string): void {
-    this.queue = this.queue.then(() => this.syncTranscriptFile(path)).catch((error) => {
+    const { generation } = this.source;
+    this.queue = this.queue.then(() => {
+      if (generation === this.source.generation) this.syncTranscriptFile(path);
+    }).catch((error) => {
+      this.source.report({ diagnostic: '无法读取会话文件' });
       this.logger.warn(`Unable to read Claude Desktop transcript update: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
@@ -328,7 +157,7 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
     const state = this.emptyFileState(birthtimeMs);
     let bytes: Buffer;
     try {
-      bytes = readFileSync(path);
+      bytes = readSessionFileSync(this.source.root, path);
     } catch {
       state.offset = snapshotSize;
       return state;
@@ -365,9 +194,16 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
   private captureStartupFiles(root: string, predicate: (path: string) => boolean): string[] {
     const files: string[] = [];
     const visit = (directory: string): void => {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = readdirSync(directory, { withFileTypes: true });
+      } catch {
+        this.source.report({ diagnostic: '无法扫描会话目录' });
+        return;
+      }
+      for (const entry of entries) {
         const path = join(directory, entry.name);
-        if (entry.isDirectory()) visit(path);
+        if (entry.isDirectory() && this.source.recursive) visit(path);
         else if (entry.isFile() && predicate(path)) files.push(path);
       }
     };
@@ -377,7 +213,7 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
 
   private syncTranscriptFile(path: string): void {
     if (!existsSync(path)) return;
-    const bytes = readFileSync(path);
+    const bytes = readSessionFileSync(this.source.root, path);
     const current = this.transcriptFiles.get(path) || this.emptyFileState(Date.now());
     const rewrittenPrefix = current.offset > 0
       && bytes.length >= current.offset
@@ -398,8 +234,9 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
     const complete = chunk.subarray(0, lastNewline + 1).toString('utf8');
     for (const rawLine of complete.split('\n')) {
       if (!rawLine.trim()) continue;
+      const row = sessionRecord(rawLine);
       const parsed = parseClaudeDesktopTranscriptLine(
-        rawLine,
+        row,
         current.sessionId,
         current.taskSummary,
         current.answerSource,
@@ -422,12 +259,15 @@ export class ClaudeDesktopTranscriptWatcherService implements OnModuleInit, OnMo
         && parsed.terminalTimestampMs < current.birthtimeMs;
       if (parsed.terminalIdentity) this.seenTerminalIds.add(parsed.terminalIdentity);
       if (duplicateTerminal || copiedHistory) continue;
-      const channels = this.channels.deliveryChannels();
+      if (parsed.event.status === 'completed' && !this.source.matches(row)) continue;
+      const channels = this.source.notify ? this.channels.deliveryChannels() : [];
       this.ingestion.ingest(parsed.event, channels, parsed.answerSource || undefined);
+      this.source.report({ lastMatchAt: new Date().toISOString() });
     }
     current.offset += lastNewline + 1;
     current.prefixDigest = this.prefixDigest(bytes, current.offset);
     this.transcriptFiles.set(path, current);
+    this.source.report({ lastReadAt: new Date().toISOString(), diagnostic: '' });
   }
 }
 

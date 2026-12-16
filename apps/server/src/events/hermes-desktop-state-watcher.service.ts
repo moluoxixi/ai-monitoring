@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import Database from 'better-sqlite3';
 import { watch, type FSWatcher } from 'chokidar';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -6,6 +6,7 @@ import { basename, join } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
 import type { NormalizedEvent } from '../database/database.types';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
 import { EventIngestionService } from './event-ingestion.service';
 import { recordValue } from '../utils/event-record';
 import { sanitizeFailureMessage, summarizeTask, truncateTail } from '../utils/event-text';
@@ -138,9 +139,14 @@ export class HermesDesktopStateWatcherService implements OnModuleInit, OnModuleD
     private readonly config: AppConfigService,
     private readonly channels: ChannelsService,
     private readonly ingestion: EventIngestionService,
+    @Optional() private readonly sources?: SessionSourcesService,
   ) {}
 
   onModuleInit(): void {
+    if (this.sources && !this.sources.legacyAutoStart && ![
+      process.env.AIMONITOR_HERMES_STATE_PATH, process.env.AIMONITOR_HERMES_SESSIONS_PATH,
+      process.env.AIMONITOR_HERMES_DESKTOP_LOG_PATH,
+    ].some(path => path?.trim())) return;
     if (existsSync(this.config.hermesStatePath)) {
       try {
         this.database = new Database(this.config.hermesStatePath, { readonly: true, fileMustExist: true });

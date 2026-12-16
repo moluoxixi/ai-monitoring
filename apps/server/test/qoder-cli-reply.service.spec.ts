@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppConfigService } from '../src/config/app-config.service';
+import type { SessionSourcesService } from '../src/session-sources/session-sources.service';
 import {
   QoderCliReplyService,
   qoderProcessInvocation,
@@ -19,7 +20,7 @@ class FakeQoderProcess extends EventEmitter {
   readonly kill = vi.fn(() => true);
 }
 
-const serviceFor = (configOverrides: Partial<AppConfigService> = {}) => {
+const serviceFor = (configOverrides: Partial<AppConfigService> = {}, sources?: SessionSourcesService) => {
   const child = new FakeQoderProcess();
   let prompt = '';
   child.stdin.on('data', (chunk) => { prompt += String(chunk); });
@@ -32,16 +33,17 @@ const serviceFor = (configOverrides: Partial<AppConfigService> = {}) => {
     qoderReplyTurnTimeoutMs: 60_000,
     ...configOverrides,
   } as AppConfigService;
-  return { child, factory, prompt: () => prompt, service: new QoderCliReplyService(config, factory) };
+  return { child, factory, prompt: () => prompt, service: new QoderCliReplyService(config, factory, sources) };
 };
 
 describe('QoderCliReplyService', () => {
   it('forks through stream-json and keeps the prompt out of argv', async () => {
     const { child, factory, prompt, service } = serviceFor();
+    const cwd = join(tmpdir(), 'project-new', 'qoder-project');
     const pending = service.dispatch({
       sessionId: 'source-session',
       text: 'continue & echo unsafe',
-      cwd: 'D:\\project-new\\qoder-project',
+      cwd,
     });
     child.stdout.write('{"type":"system","subtype":"init","session_id":"fork-session"}\n');
     const result = await pending;
@@ -51,7 +53,7 @@ describe('QoderCliReplyService', () => {
     expect(factory).toHaveBeenCalledWith('qodercli', [
       '--print', '--verbose', '--output-format', 'stream-json',
       '--resume', 'source-session', '--fork-session', '--permission-mode', 'dont_ask',
-    ], expect.objectContaining({ cwd: 'D:\\project-new\\qoder-project', windowsHide: true }));
+    ], expect.objectContaining({ cwd, windowsHide: true }));
     expect(JSON.stringify(vi.mocked(factory).mock.calls[0]?.[1])).not.toContain('echo unsafe');
     child.emit('exit', 0, null);
     await result.writerReleased;
@@ -65,15 +67,45 @@ describe('QoderCliReplyService', () => {
       mkdirSync(transcript, { recursive: true });
       writeFileSync(join(transcript, 'source-session.jsonl'), [
         'not-json',
-        JSON.stringify({ type: 'session_meta', cwd: 'D:\\project-new\\qoder' }),
+        JSON.stringify({ type: 'session_meta', cwd: join(root, 'qoder') }),
       ].join('\n'), 'utf8');
       const { child, factory, service } = serviceFor({ qoderSessionsPath: root });
       const pending = service.dispatch({ sessionId: 'source-session', text: 'continue' });
       child.stdout.write('{"type":"system","subtype":"init","session_id":"fork-session"}\n');
       await pending;
       expect(factory).toHaveBeenCalledWith(
-        'qodercli', expect.any(Array), expect.objectContaining({ cwd: 'D:\\project-new\\qoder' }),
+        'qodercli', expect.any(Array), expect.objectContaining({ cwd: join(root, 'qoder') }),
       );
+      child.emit('exit', 0, null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [true, '**/*.jsonl', 'selected'],
+    [false, '**/*.jsonl', 'fallback'],
+    [true, '**/other-*.jsonl', 'fallback'],
+  ] as const)('resolves transcript cwd with CLI enabled=%s pattern=%s', async (enabled, pattern, expected) => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ai-monitor-qoder-root-')));
+    try {
+      for (const name of ['legacy', 'selected']) {
+        const project = join(root, name, 'project', 'transcript');
+        mkdirSync(project, { recursive: true });
+        writeFileSync(join(project, 'source-session.jsonl'), JSON.stringify({ cwd: join(root, name) }));
+      }
+      const get = vi.fn(() => ({
+        enabled, rule: { preset: 'qoder-cli', root: join(root, 'selected'), pattern,
+          format: 'jsonl', completion: { field: 'message.stop_reason', equals: 'end_turn' } },
+      }));
+      const { child, factory, service } = serviceFor({
+        qoderSessionsPath: join(root, 'legacy'), projectRoot: join(root, 'fallback'),
+      }, { get } as unknown as SessionSourcesService);
+      const pending = service.dispatch({ sessionId: 'source-session', text: 'continue' });
+      child.stdout.write('{"type":"system","subtype":"init","session_id":"fork-session"}\n');
+      await pending;
+      expect(vi.mocked(factory).mock.calls[0]?.[2].cwd).toBe(join(root, expected));
+      expect(get).toHaveBeenCalledWith('qoder-cli');
       child.emit('exit', 0, null);
     } finally {
       rmSync(root, { recursive: true, force: true });

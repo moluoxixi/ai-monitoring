@@ -4,6 +4,10 @@
 
 ## 架构
 
+**首次安装默认读取 Codex CLI / Desktop 的会话文件。** 使用 Codex 本地持久化会话时，无需安装 hook、修改 Codex 配置或更换启动命令。已有数据库的安装保留原来的监听行为。
+
+在 **扩展 → 会话来源** 选择内置模板或新增 JSONL / JSON 来源，指定目录、文件名规则和完成条件。试配后保存即可生效。自定义来源默认只在本机记录。详见[配置和部署示例](docs/codex-first/session-sources.md)、[架构与性能实测](docs/codex-first/README.md)。也可以下载[离线试配页](docs/codex-first/session-lab.html)生成规则草稿。
+
 ```text
 Claude CLI
   -> 官方 Claude hooks
@@ -14,7 +18,7 @@ Claude Desktop
   -> 通知中心 :8787 -> OpenClaw / Apprise
 
 Codex CLI
-  -> notify multiplexer / App Server proxy
+  -> Codex session watcher（可选 notify multiplexer / App Server proxy）
   -> 通知中心 :8787
 
 QQ 引用回复 Codex / Claude 完成通知
@@ -24,6 +28,10 @@ QQ 引用回复 Codex / Claude 完成通知
 
 Codex Desktop
   -> Codex session watcher
+  -> 通知中心 :8787
+
+自定义 Agent
+  -> JSONL 追加记录 / JSON 快照 -> 字段匹配与回合去重
   -> 通知中心 :8787
 
 Codex App Server 客户端
@@ -65,18 +73,17 @@ Cursor Desktop
 
 ## Windows 快速部署
 
-前置条件：Windows 10/11、Node.js 20 或更高版本、Python 3.12 或更高版本，以及可访问 npm/PyPI 的网络。Python 用于官方 hook、notify 和 App Server 适配器。
+前置条件：Windows 10/11、Node.js 20 或更高版本，以及可访问 npm 的网络。仅需文件监听时可跳过 Python。使用 hook、notify 或 App Server 适配器时需要 Python 3.12 或更高版本，并能访问 PyPI。
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\scripts\install.ps1 -ConfigureHooks
+.\scripts\install.ps1
 .\scripts\run.ps1
-.\scripts\run-relay.ps1
 ```
 
 主界面：[http://127.0.0.1:8787](http://127.0.0.1:8787)。任务详情和通知记录使用 `data/monitor.db` 下的本地 SQLite，单机部署不需要 Docker、PostgreSQL、ClickHouse、Redis 或 MinIO。
 
-安装脚本注册 Claude、Codex、Hermes 和 Cursor 的 hooks/notify 适配器，并只读监听 Qoder 的 `~/.qoder/projects` session 与 Qoder 自身 `agent.log`。每个集成通过稳定的 adapter 文件名标识本项目条目，重复安装会替换旧条目而不会叠加。安装或升级时会备份 Codex、Claude、Qoder、Hermes、Cursor 配置和 Codex notify targets，并精确移除旧版 `qoder_event_adapter.py` 条目，不会改动其它 Qoder hooks。配置备份保存在 `%LOCALAPPDATA%\AI-Monitor\config-backups`，每个新备份含 `manifest.json`，不进入仓库。Hermes 首次运行还需要用 `hermes --accept-hooks` 启动一次实际任务，或在交互终端确认本项目 hook；未获 Hermes 安全同意前不会报告已配置。
+如需额外注册 Claude、Codex、Hermes 和 Cursor 的 hooks/notify 适配器，安装时显式传入 `-ConfigureHooks`。只需 Python 适配器环境可传入 `-InstallPython`。每个集成通过稳定的 adapter 文件名标识本项目条目，重复安装会替换旧条目而不会叠加。安装或升级时会备份 Codex、Claude、Qoder、Hermes、Cursor 配置和 Codex notify targets，并精确移除旧版 `qoder_event_adapter.py` 条目，不会改动其它 Qoder hooks。配置备份保存在 `%LOCALAPPDATA%\AI-Monitor\config-backups`，每个新备份含 `manifest.json`，不进入仓库。Hermes 首次运行还需要用 `hermes --accept-hooks` 启动一次实际任务，或在交互终端确认本项目 hook；未获 Hermes 安全同意前不会报告已配置。
 
 卸载时默认使用精确 marker 删除 AI Monitor 条目，保留用户其他 hooks 和设置：
 
@@ -129,7 +136,7 @@ Docker 方案包含通知中心、Apprise、OpenClaw Gateway 和已固定版本�
 .\scripts\docker-start.ps1
 ```
 
-脚本会创建或补全 `.env`，生成本地 API/Gateway token，挂载当前用户的 Codex session 目录，构建镜像并等待两个服务健康。启动后访问 [http://127.0.0.1:8787](http://127.0.0.1:8787)。AI 客户端仍运行在宿主机，因此首次部署后在宿主机执行一次：
+脚本会创建或补全 `.env`，生成本地 API/Gateway token，挂载当前用户的 Codex session 目录，构建镜像并等待两个服务健康。启动后访问 [http://127.0.0.1:8787](http://127.0.0.1:8787)。Codex 文件监听使用宿主机的只读挂载。仅在需要额外 hooks/notify 时，才在宿主机执行下列命令。
 
 ```powershell
 .\scripts\install-hooks.ps1 -ConfigureNotifications
@@ -219,12 +226,12 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 - **Hermes Desktop**：Desktop 的 `tui_gateway` 不加载 CLI shell hooks，因此服务只读监听官方 `state.db` 的终态回答、新生成的 `request_dump` 失败记录和 Desktop 日志中的新增中断标记；`finish_reason` 或日志可证明失败/中断时才按对应状态归类，不会读取请求 headers/body、thinking 或工具内容，验证状态和事件计数不与 CLI 合并。
 - **Cursor CLI**：目前只有 `conversation-search.db` 索引和编辑历史，未确认稳定的 agent session transcript；官方 `stop` 可监测响应完成，`postToolUseFailure` 只代表工具失败，不等价于整个任务/API 失败。
 - **Cursor Desktop**：独立平台条目；搜索数据库不保存可安全重放的完整终态，因此继续使用显式 runtime 的官方 hook，只报告官方能证明的“完成 + 工具失败”能力。
-- **Codex CLI**：notify multiplexer 与 App Server proxy 归入 Codex CLI，负责 CLI 的完成和严格协议错误。
+- **Codex CLI**：默认读取 session JSONL。保留已有 notify 和 App Server proxy，已确认同一线程、回合和结果的标准上报可合并。
 - **Codex Desktop**：结构化 session JSONL watcher 独立归入 Codex Desktop，补齐 Desktop 的完成、中断和带错误终态；Desktop 没有公开内部 App Server 事件订阅，不能承诺捕获每一次 API 失败。
 - **Codex 严格错误终态**：只有通过 [Codex App Server 正式协议](https://learn.chatgpt.com/docs/app-server) 的客户端，才能可靠获得 `error`、`turn/completed` 的 `completed/interrupted/failed` 以及 `item/completed`。使用 `.\scripts\run-codex-app-server-proxy.ps1` 作为该客户端的 stdio server command。
 - **Codex Desktop 限制**：Desktop 当前没有向第三方公开其内部 App Server 事件订阅，因此无法承诺外部监控能捕获每一次 Desktop API 失败。仅靠 `notify` 或猜测私有日志不能满足“错误必检”。
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
-- **Qoder sessions/logs**：默认监听 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
+- **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
 ## v1.0.10 发布报告
 

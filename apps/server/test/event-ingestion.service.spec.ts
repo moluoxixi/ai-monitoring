@@ -19,6 +19,27 @@ const serviceFor = (insertEvent = vi.fn(() => [7, true, 1])) => ({
 });
 
 describe('EventIngestionService', () => {
+  it('coalesces inserts into an anonymous refresh signal and ignores duplicates', async () => {
+    vi.useFakeTimers();
+    try {
+      const setup = serviceFor();
+      const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
+      const next = vi.fn();
+      const subscription = service.changes.subscribe(next);
+      service.ingest(event(), [], 'private text');
+      service.ingest(event(), []);
+      await vi.advanceTimersByTimeAsync(50);
+      setup.insertEvent.mockReturnValue([7, false, 0]);
+      service.ingest(event(), []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(next.mock.calls).toEqual([[{ data: 'refresh' }]]);
+      service.onModuleDestroy();
+      expect(subscription.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('persists a cleaned final answer and delays completed delivery briefly', () => {
     const setup = serviceFor();
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);

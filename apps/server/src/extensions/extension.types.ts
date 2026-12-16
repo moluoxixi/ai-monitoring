@@ -1,7 +1,7 @@
 export interface ExtensionDefinition {
   key: string;
   product: string;
-  runtime: 'cli' | 'desktop' | 'quest';
+  runtime: 'cli' | 'desktop' | 'quest' | 'custom';
   label: string;
   adapter: ExtensionAdapter;
 }

@@ -40,7 +40,13 @@ export class AppConfigService {
     0,
     numberValue(process.env.AIMONITOR_RECOVERABLE_FAILURE_GRACE_MS, 10 * 60_000),
   );
-  readonly codexSessionsPath = resolve(process.env.AIMONITOR_CODEX_SESSIONS_PATH?.trim() || resolve(homedir(), '.codex', 'sessions'));
+  readonly sessionRoots = process.env.AIMONITOR_SESSION_ROOTS?.trim() || '[]';
+  readonly codexSessionsPath = resolve(
+    process.env.AIMONITOR_CODEX_SESSIONS_PATH?.trim()
+      || resolve(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'sessions'),
+  );
+  // Compose supplies the mount path even if Qoder is not in use.
+  readonly qoderAutoStart = process.env.AIMONITOR_QODER_AUTO_START?.trim() !== '0';
   readonly qoderSessionsPath = resolve(
     process.env.AIMONITOR_QODER_SESSIONS_PATH?.trim() || resolve(homedir(), '.qoder', 'projects'),
   );

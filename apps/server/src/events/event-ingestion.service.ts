@@ -1,14 +1,15 @@
-import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional, type MessageEvent, type OnModuleDestroy } from '@nestjs/common';
+import { Subject, auditTime, share } from 'rxjs';
 import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import type { NormalizedEvent } from '../database/database.types';
-import { ExtensionsService } from '../extensions/extensions.service';
+import { ExtensionsService, isCustomClient } from '../extensions/extensions.service';
 import { PlatformScannerService } from '../extensions/platform-scanner.service';
 import { UserSettingsService } from '../settings/user-settings.service';
 import { cleanAnswerText, isRecoverableFailure, parseHeartbeatResult } from '../utils/event-text';
 
 const VERIFIED_SOURCES: Record<string, Set<string>> = {
-  'codex-cli': new Set(['codex', 'codex-notify', 'codex-app-server']),
+  'codex-cli': new Set(['codex', 'codex-notify', 'codex-app-server', 'codex-session']),
   'codex-desktop': new Set(['codex-session']),
   'claude-cli': new Set(['claude']),
   'claude-desktop': new Set(['claude-desktop']),
@@ -22,8 +23,12 @@ const VERIFIED_SOURCES: Record<string, Set<string>> = {
 };
 
 @Injectable()
-export class EventIngestionService {
+export class EventIngestionService implements OnModuleDestroy {
   private readonly logger = new Logger(EventIngestionService.name);
+  // A batch of terminal records only needs one dashboard refresh. Never stream
+  // prompts, metadata or answers. The dashboard re-reads the committed rows.
+  private readonly changed = new Subject<MessageEvent>();
+  readonly changes = this.changed.pipe(auditTime(30), share());
 
   constructor(
     private readonly database: DatabaseService,
@@ -33,13 +38,23 @@ export class EventIngestionService {
     @Optional() private readonly scanner?: PlatformScannerService,
   ) {}
 
+  onModuleDestroy(): void {
+    this.changed.complete();
+  }
+
   ingest(event: NormalizedEvent, channels: string[], answerSource?: unknown): [number, boolean] {
-    if (this.extensions.resolve(event.client) === 'other') {
+    const extensionKey = this.extensions.resolve(event.client);
+    if (extensionKey === 'other') {
       const migrated = this.extensions.legacyMigration(event.client);
       if (migrated) {
         throw new BadRequestException(`client key "${event.client}" was migrated to "${migrated}"; send the canonical key`);
       }
       throw new BadRequestException('event client must be a canonical extension key');
+    }
+    const custom = isCustomClient(extensionKey);
+    if (custom !== (event.source === 'custom-session')
+      || (custom && (event.client !== extensionKey || !this.extensions.get(extensionKey).adapter.active))) {
+      throw new BadRequestException('invalid or inactive custom session source');
     }
     const metadataSource = event.metadata.answer_source;
     delete event.metadata.answer_source;
@@ -86,14 +101,14 @@ export class EventIngestionService {
       ? this.config.answerCaptureGraceMs
       : recoverableFailure ? Number(this.config.recoverableFailureGraceMs || 0) : 0;
     const [eventId, inserted] = this.database.insertEvent(event, deliveryChannels, deliveryDelay);
+    if (inserted) this.changed.next({ data: 'refresh' });
     const sessionId = typeof event.metadata.session_id === 'string'
       ? event.metadata.session_id
       : typeof event.metadata.thread_id === 'string' ? event.metadata.thread_id : '';
-    if (sessionId && ['completed', 'interrupted'].includes(event.status)) {
+    if (!custom && sessionId && ['completed', 'interrupted'].includes(event.status)) {
       this.suppressProvisionalFailures(event.client, sessionId);
     }
-    const extensionKey = this.extensions.resolve(event.client);
-    if (extensionKey !== 'other' && (VERIFIED_SOURCES[extensionKey]?.has(event.source.trim().toLowerCase()) ?? false) && inserted) {
+    if (inserted && (custom || VERIFIED_SOURCES[extensionKey]?.has(event.source.trim().toLowerCase()))) {
       try {
         this.settings.markMonitorVerified(extensionKey, event.source);
       } catch (error) {
@@ -104,9 +119,12 @@ export class EventIngestionService {
   }
 
   deliveryChannelsFor(client: string, channels: string[]): string[] {
-    if (!this.scanner) return [...channels];
-    const visible = new Set(this.extensions.effectiveVisibleKeys(this.scanner.snapshot(), this.settings.snapshot()));
-    return visible.has(client) ? [...channels] : [];
+    if (!channels.length) return [];
+    if (isCustomClient(client)) {
+      if (!this.extensions.customNotificationsEnabled(client)) return [];
+    } else if (!this.scanner) return [...channels];
+    const visible = this.extensions.effectiveVisibleKeys(this.scanner?.snapshot(), this.settings.snapshot());
+    return visible.includes(client) ? [...channels] : [];
   }
 
   /** Called by watchers when a user starts a follow-up turn. */

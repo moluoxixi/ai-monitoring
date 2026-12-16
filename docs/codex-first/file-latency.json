@@ -1,0 +1,80 @@
+[
+  {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "files": 100,
+        "active": 1,
+        "readyMs": 16.5,
+        "n": 40,
+        "medianMs": 12.32,
+        "p95Ms": 18.53,
+        "maxMs": 119.62
+      },
+      {
+        "files": 10000,
+        "active": 1,
+        "readyMs": 441.3,
+        "n": 40,
+        "medianMs": 12.07,
+        "p95Ms": 16.19,
+        "maxMs": 34.13
+      }
+    ]
+  },
+  {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "files": 10000,
+        "active": 32,
+        "readyMs": 299.6,
+        "n": 1280,
+        "medianMs": 24.75,
+        "p95Ms": 92.39,
+        "maxMs": 125.41
+      }
+    ]
+  },
+  {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "files": 100,
+        "active": 1,
+        "readyMs": 20.6,
+        "n": 40,
+        "medianMs": 12.68,
+        "p95Ms": 17.8,
+        "maxMs": 32.77
+      },
+      {
+        "files": 10000,
+        "active": 1,
+        "readyMs": 353.1,
+        "n": 40,
+        "medianMs": 12.02,
+        "p95Ms": 13.72,
+        "maxMs": 14.96
+      }
+    ]
+  },
+  {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "files": 10000,
+        "active": 32,
+        "readyMs": 290.6,
+        "n": 1280,
+        "medianMs": 23.14,
+        "p95Ms": 37.13,
+        "maxMs": 48.58
+      }
+    ]
+  }
+]

@@ -26,6 +26,7 @@ describe('UserSettingsService', () => {
     const service = new UserSettingsService(makeConfig(path), new ExtensionsService());
 
     service.markMonitorVerified('codex-cli', 'codex', '2026-08-14T00:00:00.000Z');
+    service.markMonitorVerified('codex-cli', 'codex', '2026-08-14T00:01:00.000Z');
 
     expect(new UserSettingsService(makeConfig(path), new ExtensionsService()).snapshot().monitorVerification).toEqual({
       'codex-cli': {
@@ -35,6 +36,10 @@ describe('UserSettingsService', () => {
       },
     });
     expect(JSON.parse(readFileSync(path, 'utf8'))).not.toHaveProperty('monitorVerification.codex-cli.prompt');
+    service.markMonitorVerified('codex-cli', 'codex-session', '2026-08-14T00:02:00.000Z');
+    expect(JSON.parse(readFileSync(path, 'utf8')).monitorVerification['codex-cli']).toMatchObject({
+      lastVerifiedAt: '2026-08-14T00:02:00.000Z', verificationSource: 'codex-session',
+    });
   });
 
   it('does not trust corrupted settings and rejects unsupported extensions', () => {

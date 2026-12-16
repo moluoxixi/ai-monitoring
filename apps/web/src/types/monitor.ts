@@ -69,7 +69,7 @@ export interface ExtensionAdapter {
 export interface ExtensionCard {
   key: string
   product: string
-  runtime: 'cli' | 'desktop' | 'quest'
+  runtime: 'cli' | 'desktop' | 'quest' | 'custom'
   label: string
   adapter: ExtensionAdapter
   event_count: number

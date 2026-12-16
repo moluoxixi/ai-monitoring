@@ -70,11 +70,23 @@ def _all_session_paths(codex_home: Path | None = None) -> list[Path]:
     return paths
 
 
+def _stable_id(value: Any) -> str:
+    """Match the session reader's string and JavaScript-safe integer IDs."""
+    if isinstance(value, str):
+        return value.strip()
+    if type(value) in (int, float) and abs(value) < 2**53 and int(value) == value:
+        return str(int(value))
+    return ""
+
+
 def _decode_session_meta(item: Any) -> tuple[str, dict[str, Any]] | None:
     if not isinstance(item, dict) or item.get("type") != "session_meta":
         return None
     payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-    session_id = str(payload.get("session_id") or payload.get("id") or "")
+    # A fork can retain its root's session_id alongside its own thread id.
+    session_id = _stable_id(payload.get("id")) or _stable_id(payload.get("session_id"))
+    if not session_id:
+        return None
     source = payload.get("source")
     thread_source = _text(payload.get("thread_source") or item.get("thread_source"))
     originator = _text(payload.get("originator") or item.get("originator"))
@@ -86,6 +98,22 @@ def _decode_session_meta(item: Any) -> tuple[str, dict[str, Any]] | None:
     }
 
 
+def _read_owner(path: Path) -> tuple[str, dict[str, Any]] | None:
+    """Only the first valid session_meta owns the file, even if later rows copy an ancestor."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as session:
+            for line in session:
+                try:
+                    decoded = _decode_session_meta(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                if decoded is not None:
+                    return decoded
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
 def _session_index(codex_home: Path | None = None) -> dict[str, dict[str, Any]]:
     roots = _session_roots(codex_home)
     cache_key = str(roots[0].parent)
@@ -93,24 +121,13 @@ def _session_index(codex_home: Path | None = None) -> dict[str, dict[str, Any]]:
         return _INDEX_CACHE[cache_key]
     index: dict[str, dict[str, Any]] = {}
     for path in _all_session_paths(codex_home):
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as session:
-                for line in session:
-                    try:
-                        decoded = _decode_session_meta(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-                    if decoded is None:
-                        continue
-                    session_id, identity = decoded
-                    if not session_id:
-                        break
-                    previous = index.get(session_id)
-                    if previous is None or (previous.get("is_subagent") and not identity.get("is_subagent")):
-                        index[session_id] = identity
-                    break
-        except (OSError, UnicodeError):
+        owner = _read_owner(path)
+        if owner is None:
             continue
+        session_id, identity = owner
+        previous = index.get(session_id)
+        if previous is None or (previous.get("is_subagent") and not identity.get("is_subagent")):
+            index[session_id] = identity
     _INDEX_CACHE[cache_key] = index
     return index
 
@@ -120,28 +137,11 @@ def read_session_identity(thread_id: str, codex_home: Path | None = None) -> dic
     cache_key = (str(_session_roots(codex_home)[0].parent), thread_id)
     if cache_key in _IDENTITY_CACHE:
         return dict(_IDENTITY_CACHE[cache_key])
-    candidates = _candidate_paths(thread_id, codex_home)
-    paths = candidates
-    for path in paths:
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as session:
-                for line in session:
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(item, dict) or item.get("type") != "session_meta":
-                        continue
-                    decoded = _decode_session_meta(item)
-                    if decoded is None:
-                        continue
-                    session_id, identity = decoded
-                    if session_id and session_id != thread_id:
-                        continue
-                    _IDENTITY_CACHE[cache_key] = identity
-                    return dict(identity)
-        except (OSError, UnicodeError):
-            continue
+    for path in _candidate_paths(thread_id, codex_home):
+        owner = _read_owner(path)
+        if owner is not None and owner[0] == thread_id:
+            _IDENTITY_CACHE[cache_key] = owner[1]
+            return dict(owner[1])
     identity = _session_index(codex_home).get(thread_id, {})
     _IDENTITY_CACHE[cache_key] = identity
     return dict(identity)

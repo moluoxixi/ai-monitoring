@@ -1,326 +1,48 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Optional, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { watch, type FSWatcher } from 'chokidar';
-import { createReadStream, existsSync, readdirSync, statSync, type Dirent, type Stats } from 'node:fs';
-import { extname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { existsSync, readdirSync, statSync, type Dirent, type Stats } from 'node:fs';
+import { join, sep } from 'node:path';
+import { CodexDirectoryWatcher } from './codex-directory-watcher';
+import { createHash } from 'node:crypto';
+import { DatabaseService } from '../database/database.service';
+import type { FileHandle } from 'node:fs/promises';
+import { openSessionFile, verifySessionFile } from '../session-sources/safe-file';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
+import { BuiltinSessionSource } from './builtin-session-source';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
-import type { NormalizedEvent } from '../database/database.types';
 import { EventIngestionService } from './event-ingestion.service';
-import { recordValue } from '../utils/event-record';
-import { sanitizeFailureMessage, summarizeTask, truncateTail } from '../utils/event-text';
-import { eventTiming, normalizeEventTimestamp } from '../utils/event-timing';
+import { applyCodexSessionLine, emptyFileState, type FileState } from './codex-session-parser';
+import { sessionRecord } from './session-record';
+export { parseCodexSessionLine } from './codex-session-parser';
 
 // Preserve the pre-refactor import path for integrations outside this workspace.
 export { sanitizeFailureMessage, summarizeTask } from '../utils/event-text';
 
-const INITIAL_TAIL_BYTES = 1024 * 1024;
+const HEAD_BYTES = 4096;
+const TAIL_BYTES = 128;
+const digest = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+const READ_CHUNK = 256 * 1024;
+// Inline tool output can be tens of MiB. Drop an oversized record through LF
+// without treating a suffix of its payload as a new JSONL record.
+const MAX_LINE_BYTES = 8 * 1024 * 1024;
+// Filesystems can round mtime down. Only use it to skip clearly cold files.
+// The terminal timestamp still has to pass the exact cutoff in syncFile.
+const MTIME_TOLERANCE_MS = 2_000;
 
-interface FileState {
+interface Cursor extends FileState {
+  observedSize?: number;
+  oversizedThrough?: number;
+  head?: string;
+  headLength?: number;
+  anchor?: Buffer;
+}
+
+interface Baseline {
   identity: string;
-  offset: number;
-  ownerEstablished: boolean;
-  sessionId: string;
-  isFork: boolean;
-  forkCreatedAtMs: number | null;
-  ownedTurnIds: Set<string>;
-  activeOwnedTurnId: string;
-  taskSummary: string;
-  answerSource: string;
-  startedAt: string;
-  startedTurnId: string;
-  isSubagent: boolean;
-  client: 'codex-cli' | 'codex-desktop';
+  size: number;
+  skip: boolean;
 }
-
-interface ParsedTerminalEvent {
-  event?: NormalizedEvent;
-  answerSource: string;
-  sessionId: string;
-  taskSummary: string;
-  isSubagent: boolean;
-  client: 'codex-cli' | 'codex-desktop';
-  timestampMs: number | null;
-  /** Present only when a task_started record changes the active turn timing. */
-  startedAt?: string;
-  startedTurnId?: string;
-  consumeStartedTiming?: boolean;
-  /** A new user turn supersedes a provisional provider failure. */
-  suppressProvisional?: boolean;
-}
-
-const sessionIdentity = (payload: Record<string, unknown>, currentClient: 'codex-cli' | 'codex-desktop' = 'codex-desktop'):
-  { isSubagent: boolean; client: 'codex-cli' | 'codex-desktop' } => {
-  const source = payload.source;
-  const sourceObject = recordValue(source);
-  const sourceText = typeof source === 'string' ? source.toLowerCase() : '';
-  const threadSource = String(payload.thread_source || sourceObject.thread_source || '').toLowerCase();
-  const originator = String(payload.originator || '').toLowerCase();
-  const isSubagent = Boolean(sourceObject.subagent)
-    || sourceText === 'subagent'
-    || String(sourceObject.type || '').toLowerCase() === 'subagent'
-    || String(sourceObject.kind || '').toLowerCase() === 'subagent'
-    || threadSource === 'subagent';
-  if (isSubagent) return { isSubagent: true, client: currentClient };
-  const runtimeText = `${sourceText} ${originator}`.replace(/[_-]+/g, ' ');
-  if (/\b(desktop|vscode|ide)\b/.test(runtimeText)) return { isSubagent: false, client: 'codex-desktop' };
-  if (/\b(cli|tui|command line)\b/.test(runtimeText)) return { isSubagent: false, client: 'codex-cli' };
-  if (threadSource === 'cli') return { isSubagent: false, client: 'codex-cli' };
-  return { isSubagent: false, client: currentClient };
-};
-
-const safeErrorCode = (error: Record<string, unknown>): string => {
-  const info = error.codex_error_info;
-  const candidate = typeof info === 'string' ? info : Object.keys(recordValue(info))[0];
-  return candidate && /^[a-z0-9_.:-]{1,100}$/i.test(candidate) ? candidate : 'codex_task_failed';
-};
-
-const responseItemUserText = (item: Record<string, unknown>, payload: Record<string, unknown>): string => {
-  if (item.type !== 'response_item' || payload.type !== 'message' || payload.role !== 'user') return '';
-  if (!Array.isArray(payload.content)) return '';
-  return payload.content
-    .map((content) => recordValue(content))
-    .filter((content) => content.type === 'input_text' && typeof content.text === 'string')
-    .map((content) => String(content.text))
-    .join('\n')
-    .trim();
-};
-
-const protocolTimestampMs = (value: unknown): number | null => {
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null;
-    return Math.abs(value) < 100_000_000_000 ? value * 1_000 : value;
-  }
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const numeric = Number(value);
-  if (Number.isFinite(numeric)) return Math.abs(numeric) < 100_000_000_000 ? numeric * 1_000 : numeric;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-};
-
-export const parseCodexSessionLine = (
-  line: string,
-  currentSessionId = '',
-  currentTaskSummary = '',
-  currentIsSubagent = false,
-  currentAnswerSource = '',
-  currentClient: 'codex-cli' | 'codex-desktop' = 'codex-desktop',
-  currentStartedAt = '',
-  currentStartedTurnId = '',
-): ParsedTerminalEvent => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return { sessionId: currentSessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, isSubagent: currentIsSubagent, client: currentClient, timestampMs: null };
-  }
-  const item = recordValue(raw);
-  const payload = recordValue(item.payload);
-  if (item.type === 'session_meta') {
-    const sessionId = String(payload.session_id || payload.id || currentSessionId);
-    const identity = sessionIdentity({ ...item, ...payload }, currentClient);
-    return { sessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, isSubagent: identity.isSubagent, client: identity.client, timestampMs: null };
-  }
-  const responseUserMessage = responseItemUserText(item, payload);
-  if (responseUserMessage) {
-    return {
-      sessionId: currentSessionId,
-      taskSummary: summarizeTask(responseUserMessage) || currentTaskSummary,
-      answerSource: '',
-      isSubagent: currentIsSubagent,
-      client: currentClient,
-      timestampMs: null,
-      startedAt: '',
-      startedTurnId: '',
-      suppressProvisional: Boolean(currentSessionId && !currentIsSubagent),
-    };
-  }
-  if (item.type !== 'event_msg') {
-    return { sessionId: currentSessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, isSubagent: currentIsSubagent, client: currentClient, timestampMs: null };
-  }
-  const kind = String(payload.type || '');
-  if (kind === 'user_message') {
-    return {
-      sessionId: currentSessionId,
-      taskSummary: summarizeTask(payload.message) || currentTaskSummary,
-      answerSource: '',
-      isSubagent: currentIsSubagent,
-      client: currentClient,
-      timestampMs: null,
-      startedAt: '',
-      startedTurnId: '',
-      suppressProvisional: Boolean(currentSessionId && !currentIsSubagent),
-    };
-  }
-  if (kind === 'task_started') {
-    return {
-      sessionId: currentSessionId,
-      taskSummary: currentTaskSummary,
-      answerSource: currentAnswerSource,
-      isSubagent: currentIsSubagent,
-      client: currentClient,
-      timestampMs: null,
-      startedAt: normalizeEventTimestamp(item.timestamp),
-      startedTurnId: String(payload.turn_id || ''),
-      suppressProvisional: Boolean(currentSessionId && !currentIsSubagent),
-    };
-  }
-  if (kind === 'agent_message') {
-    const message = typeof payload.message === 'string' ? truncateTail(payload.message, 24_000) : '';
-    return {
-      sessionId: currentSessionId,
-      taskSummary: currentTaskSummary,
-      answerSource: message || currentAnswerSource,
-      isSubagent: currentIsSubagent,
-      client: currentClient,
-      timestampMs: null,
-    };
-  }
-  if (!['task_complete', 'turn_aborted'].includes(kind)) {
-    return { sessionId: currentSessionId, taskSummary: currentTaskSummary, answerSource: currentAnswerSource, isSubagent: currentIsSubagent, client: currentClient, timestampMs: null };
-  }
-  const turnId = String(payload.turn_id || '');
-  if (!currentSessionId || !turnId || currentIsSubagent) {
-    return { sessionId: currentSessionId, taskSummary: '', answerSource: '', isSubagent: currentIsSubagent, client: currentClient, timestampMs: null };
-  }
-
-  const error = recordValue(payload.error);
-  const failed = kind === 'task_complete' && Object.keys(error).length > 0;
-  const failureMessage = failed ? sanitizeFailureMessage(error.message) : '';
-  const status = failed ? 'failed' : kind === 'task_complete' ? 'completed' : 'interrupted';
-  const labels = {
-    completed: { title: 'Codex task completed', message: 'Codex turn completed' },
-    failed: { title: 'Codex task failed', message: 'Codex turn failed' },
-    interrupted: { title: 'Codex task interrupted', message: 'Codex turn was interrupted' },
-  } as const;
-  const timestamp = typeof item.timestamp === 'string' ? Date.parse(item.timestamp) : Number.NaN;
-  const terminalTimestamp = Number.isFinite(timestamp) ? timestamp : null;
-  const matchesStartedTurn = currentStartedTurnId === turnId;
-  const timing = eventTiming(matchesStartedTurn ? currentStartedAt : '', item.timestamp);
-  return {
-    sessionId: currentSessionId,
-    taskSummary: '',
-    isSubagent: currentIsSubagent,
-    client: currentClient,
-    timestampMs: terminalTimestamp,
-    consumeStartedTiming: matchesStartedTurn,
-    answerSource: status === 'completed'
-      ? (typeof payload.last_agent_message === 'string' ? truncateTail(payload.last_agent_message, 24_000) : currentAnswerSource)
-      : '',
-    event: {
-      source_event_id: `${currentSessionId}:${turnId}:${status}`,
-      source: 'codex-session',
-      client: currentClient,
-      kind,
-      status,
-      title: labels[status].title,
-      message: currentTaskSummary ? `提问：${currentTaskSummary}` : labels[status].message,
-      error_code: failed ? safeErrorCode(error) : null,
-      metadata: {
-        thread_id: currentSessionId,
-        turn_id: turnId,
-        ...(currentTaskSummary ? { task_summary: currentTaskSummary } : {}),
-        ...(failureMessage ? { failure_message: failureMessage } : {}),
-        ...(timing ? { timing } : {}),
-      },
-    },
-  };
-};
-
-const unchangedFileResult = (state: FileState): ParsedTerminalEvent => ({
-  sessionId: state.sessionId,
-  taskSummary: state.taskSummary,
-  answerSource: state.answerSource,
-  isSubagent: state.isSubagent,
-  client: state.client,
-  timestampMs: null,
-});
-
-const applyParsedFileResult = (state: FileState, parsed: ParsedTerminalEvent): void => {
-  state.sessionId = parsed.sessionId;
-  state.taskSummary = parsed.taskSummary;
-  state.answerSource = parsed.event ? '' : parsed.answerSource;
-  state.startedAt = parsed.consumeStartedTiming ? '' : parsed.startedAt ?? state.startedAt;
-  state.startedTurnId = parsed.consumeStartedTiming ? '' : parsed.startedTurnId ?? state.startedTurnId;
-  state.isSubagent = parsed.isSubagent;
-  state.client = parsed.client;
-};
-
-const applyCodexSessionLine = (line: string, state: FileState): ParsedTerminalEvent => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return unchangedFileResult(state);
-  }
-  const item = recordValue(raw);
-  const payload = recordValue(item.payload);
-  if (item.type === 'session_meta') {
-    if (state.ownerEstablished) return unchangedFileResult(state);
-    const sessionId = String(payload.session_id || payload.id || '').trim();
-    if (!sessionId) return unchangedFileResult(state);
-    const identity = sessionIdentity({ ...item, ...payload }, state.client);
-    state.ownerEstablished = true;
-    state.sessionId = sessionId;
-    state.isSubagent = identity.isSubagent;
-    state.client = identity.client;
-    state.isFork = Boolean(String(payload.forked_from_id || '').trim());
-    state.forkCreatedAtMs = state.isFork
-      ? protocolTimestampMs(payload.timestamp) ?? protocolTimestampMs(item.timestamp)
-      : null;
-    return unchangedFileResult(state);
-  }
-  if (!state.ownerEstablished) return unchangedFileResult(state);
-
-  const responseUserMessage = responseItemUserText(item, payload);
-  const kind = item.type === 'event_msg' ? String(payload.type || '') : '';
-  const turnId = String(payload.turn_id || '');
-  if (state.isFork) {
-    if (kind === 'task_started') {
-      const startedAtMs = protocolTimestampMs(payload.started_at);
-      const forkCreatedAtSecond = state.forkCreatedAtMs === null
-        ? null
-        : Math.floor(state.forkCreatedAtMs / 1_000) * 1_000;
-      if (!turnId || forkCreatedAtSecond === null || startedAtMs === null || startedAtMs < forkCreatedAtSecond) {
-        return unchangedFileResult(state);
-      }
-      state.ownedTurnIds.add(turnId);
-      state.activeOwnedTurnId = turnId;
-    } else if (responseUserMessage || kind === 'user_message' || kind === 'agent_message') {
-      if (!state.activeOwnedTurnId || !state.ownedTurnIds.has(state.activeOwnedTurnId)) {
-        return unchangedFileResult(state);
-      }
-    } else if (kind === 'task_complete' || kind === 'turn_aborted') {
-      if (!turnId || !state.ownedTurnIds.has(turnId)) return unchangedFileResult(state);
-    }
-  }
-
-  const preserveOwnedTiming = state.isFork
-    && Boolean(responseUserMessage || kind === 'user_message')
-    && state.startedTurnId === state.activeOwnedTurnId;
-  const ownedStartedAt = state.startedAt;
-  const ownedStartedTurnId = state.startedTurnId;
-  const parsed = parseCodexSessionLine(
-    line,
-    state.sessionId,
-    state.taskSummary,
-    state.isSubagent,
-    state.answerSource,
-    state.client,
-    state.startedAt,
-    state.startedTurnId,
-  );
-  applyParsedFileResult(state, parsed);
-  if (preserveOwnedTiming) {
-    state.startedAt = ownedStartedAt;
-    state.startedTurnId = ownedStartedTurnId;
-  }
-  if (state.isFork && parsed.event && turnId) {
-    state.ownedTurnIds.delete(turnId);
-    if (state.activeOwnedTurnId === turnId) state.activeOwnedTurnId = '';
-  }
-  return parsed;
-};
 
 const fileIdentity = (stats: Stats): string => `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
 
@@ -332,184 +54,419 @@ const filesystemErrorCode = (error: unknown): string => {
 const isTransientDiscoveryError = (error: unknown): boolean =>
   ['ENOENT', 'ENOTDIR'].includes(filesystemErrorCode(error));
 
-const emptyFileState = (identity: string, offset: number): FileState => ({
-  identity,
-  offset,
-  ownerEstablished: false,
-  sessionId: '',
-  isFork: false,
-  forkCreatedAtMs: null,
-  ownedTurnIds: new Set<string>(),
-  activeOwnedTurnId: '',
-  taskSummary: '',
-  answerSource: '',
-  startedAt: '',
-  startedTurnId: '',
-  isSubagent: false,
-  client: 'codex-desktop',
-});
-
 @Injectable()
 export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CodexSessionWatcherService.name);
-  private readonly files = new Map<string, FileState>();
-  private watcher: FSWatcher | null = null;
-  private queue = Promise.resolve();
-  private discoveryTimer: NodeJS.Timeout | null = null;
-  private readonly discoveryPending = new Set<string>();
+  private readonly source: BuiltinSessionSource;
+  private readonly files = new Map<string, Cursor>();
+  private readonly baselines = new Map<string, Baseline>();
+  private readonly active = new Set<string>();
+  private readonly delayed = new Map<string, NodeJS.Timeout>();
+  private readonly rechecks = new Map<string, NodeJS.Timeout>();
+  private readonly live = new Set<string>();
+  private readonly waiting = new Set<string>();
+  private readonly reading = new Map<string, Promise<void>>();
+  private scan?: Generator<string | null>;
+  private watcher: FSWatcher | CodexDirectoryWatcher | null = null;
+  private fallback = false;
+  private closing = Promise.resolve();
+  private discoveryTimer?: NodeJS.Timeout;
+  private readonly cutoff: number;
 
   constructor(
-    private readonly config: AppConfigService,
+    config: AppConfigService,
     private readonly channels: ChannelsService,
     private readonly ingestion: EventIngestionService,
-  ) {}
+    @Optional() sources?: SessionSourcesService,
+    @Optional() private readonly database?: DatabaseService,
+  ) {
+    this.source = new BuiltinSessionSource('codex', config.codexSessionsPath, sources);
+    this.cutoff = Date.now() - config.codexBackfillMinutes * 60_000;
+  }
 
   onModuleInit(): void {
-    if (!existsSync(this.config.codexSessionsPath)) return;
-    const startupFiles = this.captureStartupFiles(this.config.codexSessionsPath);
-    this.watcher = watch(this.config.codexSessionsPath, {
-      ignoreInitial: false,
-      ignored: (path, stats) => Boolean(stats?.isFile()) && extname(path).toLowerCase() !== '.jsonl',
-      awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 50 },
+    this.source.bind((changed) => {
+      this.stop();
+      if (!this.source.enabled) return;
+      this.start(changed);
+      this.discoveryTimer = setInterval(() => {
+        if (!this.watcher) this.start(false);
+        else this.discoverFiles(128);
+      }, 2_000);
     });
-    this.watcher.on('add', (path) => {
-      if (extname(path).toLowerCase() !== '.jsonl') return;
-      const backfillEnd = startupFiles.get(path);
-      startupFiles.delete(path);
-      if (backfillEnd === undefined) {
-        this.enqueue(path, true);
-        return;
+  }
+
+  private start(changed: boolean): void {
+    const { root, generation } = this.source;
+    if (!existsSync(root)) {
+      this.source.report({ diagnostic: '等待会话目录' });
+      return;
+    }
+    // A live edit freezes byte boundaries before returning from save. Incomplete
+    // records crossing that boundary belong to the live stream.
+    const cutoff = Math.max(this.cutoff, this.source.baselineAt ?? 0);
+    if (changed) {
+      for (const path of this.paths(root)) {
+        if (!path) continue;
+        try {
+          const stats = statSync(path);
+          this.baselines.set(path, { size: stats.size, identity: fileIdentity(stats), skip: true });
+        } catch (error) {
+          this.warnDiscoveryFailure('inspect file', error);
+        }
       }
-      // Recover terminal turns that completed while the relay was offline.
-      // syncFile applies codexBackfillMinutes to startup reads, and the
-      // database de-duplicates existing channel deliveries, so restarting
-      // the service cannot replay already delivered notifications.
-      this.enqueue(path, true, backfillEnd);
-      this.enqueue(path, true);
+    }
+    this.source.report({ files: this.baselines.size, diagnostic: '' });
+    let ready = false;
+    const polling = this.fallback || /^(true|1)$/i.test(process.env.CHOKIDAR_USEPOLLING || '');
+    const watcher = polling ? watch(root, {
+      usePolling: true, interval: this.fallback ? 1000 : 100,
+      alwaysStat: true,
+      ignoreInitial: false,
+      followSymlinks: false,
+      depth: this.source.recursive ? undefined : 0,
+      ignored: (path, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile() && !this.source.accepts(path))),
+    }) : new CodexDirectoryWatcher(root, this.source.recursive, path => this.source.accepts(path));
+    this.watcher = watcher;
+    watcher.on('ready', () => { ready = true; });
+    watcher.on('add', (path: string, stats?: Stats) => {
+      if (generation !== this.source.generation || !stats?.isFile() || !this.source.accepts(path)) return;
+      // Reuse the initial enumeration. Only a live rule switch needs a
+      // synchronous snapshot so appends immediately after save remain visible.
+      if (!ready && !changed && !this.files.has(path)) {
+        this.baselines.set(path, { size: stats.size, identity: fileIdentity(stats), skip: stats.mtimeMs < cutoff - MTIME_TOLERANCE_MS });
+        this.reportFiles();
+      }
+      const baseline = this.baselines.get(path);
+      // Cold histories need no reads until resumed. The frozen boundary still
+      // lets us restore context and recognize a split line on the next append.
+      if (baseline?.skip && stats.size === baseline.size && baseline.identity === fileIdentity(stats)) return;
+      if (baseline) this.enqueue(path, true);
+      else this.changed(path);
     });
-    this.watcher.on('change', (path) => {
-      if (extname(path).toLowerCase() === '.jsonl') this.enqueue(path, true);
+    watcher.on('change', (path: string) => {
+      if (generation === this.source.generation && this.source.accepts(path)) this.changed(path);
     });
-    this.watcher.on('unlink', (path) => this.files.delete(path));
-    this.watcher.on('error', (error) => {
-      this.logger.error(`Codex session watcher failed: ${error instanceof Error ? error.message : String(error)}`);
+    watcher.on('unlink', (path: string) => {
+      if (generation !== this.source.generation) return;
+      this.files.delete(path);
+      this.baselines.delete(path);
+      this.active.delete(path);
+      this.reportFiles();
     });
-    this.discoveryTimer = setInterval(() => this.discoverFiles(), 2_000);
+    watcher.on('unlinkDir', (dir: string) => {
+      if (generation !== this.source.generation) return;
+      for (const index of [this.files, this.baselines, this.active]) {
+        for (const path of index.keys()) if (path.startsWith(dir + sep)) index.delete(path);
+      }
+      this.reportFiles();
+    });
+    watcher.on('error', () => {
+      if (generation !== this.source.generation || this.watcher !== watcher) return;
+      if (watcher instanceof CodexDirectoryWatcher) {
+        this.fallback = true;
+        void watcher.close();
+        this.watcher = null;
+        this.start(false);
+      }
+      this.source.report({ diagnostic: '监听异常，正在补查文件' });
+    });
+  }
+
+  private stop(): void {
+    clearInterval(this.discoveryTimer);
+    for (const timer of [...this.delayed.values(), ...this.rechecks.values()]) clearTimeout(timer);
+    this.delayed.clear();
+    this.rechecks.clear();
+    this.active.clear();
+    this.files.clear();
+    this.baselines.clear();
+    this.waiting.clear();
+    this.live.clear();
+    this.scan = undefined;
+    const watcher = this.watcher;
+    this.watcher = null;
+    if (watcher) {
+      const closing = watcher.close();
+      this.closing = this.closing.then(() => closing);
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
-    await this.watcher?.close();
-    await this.queue;
+    this.source.destroy();
+    this.stop();
+    await Promise.all([this.closing, this.queue]);
+  }
+
+  private changed(path: string): void {
+    this.active.delete(path);
+    this.active.add(path);
+    if (this.active.size > 32) this.active.delete(this.active.values().next().value!);
+    if (!this.delayed.has(path)) {
+      this.delayed.set(path, setTimeout(() => {
+        this.delayed.delete(path);
+        this.enqueue(path);
+      }, 10));
+    }
+    // Filesystem notifications may coalesce the final append with the preceding partial line.
+    clearTimeout(this.rechecks.get(path));
+    this.rechecks.set(path, setTimeout(() => {
+      this.rechecks.delete(path);
+      this.checkSize(path);
+    }, 65));
   }
 
   async syncFile(path: string, createDeliveries = true, readLimit?: number): Promise<void> {
-    const stats = statSync(path);
-    const readableSize = Math.min(stats.size, readLimit ?? stats.size);
-    const identity = fileIdentity(stats);
-    let state = this.files.get(path);
-    const initial = !state || state.identity !== identity || readableSize < state.offset;
-    if (!state || state.identity !== identity || readableSize < state.offset) {
-      const cutoff = Date.now() - this.config.codexBackfillMinutes * 60_000;
-      if (stats.mtimeMs < cutoff) {
-        const skippedState = emptyFileState(identity, readableSize);
-        await this.readFileOwner(path, skippedState);
-        this.files.set(path, skippedState);
-        return;
-      }
-      state = emptyFileState(identity, Math.max(0, readableSize - INITIAL_TAIL_BYTES));
-      if (state.offset > 0) {
-        const context = await this.readContextBefore(path, state.offset);
-        state.ownerEstablished = context.ownerEstablished;
-        state.sessionId = context.sessionId;
-        state.isFork = context.isFork;
-        state.forkCreatedAtMs = context.forkCreatedAtMs;
-        state.ownedTurnIds = context.ownedTurnIds;
-        state.activeOwnedTurnId = context.activeOwnedTurnId;
-        state.taskSummary = context.taskSummary;
-        state.answerSource = context.answerSource;
-        state.startedAt = context.startedAt;
-        state.startedTurnId = context.startedTurnId;
-        state.isSubagent = context.isSubagent;
-        state.client = context.client;
-      }
-      this.files.set(path, state);
-    }
-    if (readableSize === state.offset) return;
-
-    const start = state.offset;
-    const bytes = await this.readBytes(path, start, readableSize);
-    const lastNewline = bytes.lastIndexOf(0x0a);
-    if (lastNewline < 0) return;
-    const complete = bytes.subarray(0, lastNewline + 1).toString('utf8');
-    const lines = complete.split('\n');
-    if (initial && start > 0) lines.shift();
-    const cutoff = Date.now() - this.config.codexBackfillMinutes * 60_000;
-    for (const rawLine of lines) {
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      if (!line) continue;
-      const parsed = applyCodexSessionLine(line, state);
-      if (parsed.suppressProvisional && parsed.sessionId) {
-        this.ingestion.suppressProvisionalFailures?.(parsed.client, parsed.sessionId);
-      }
-      if (!parsed.event) continue;
-      if (initial && parsed.timestampMs !== null && parsed.timestampMs < cutoff) continue;
-      const channels = createDeliveries ? this.channels.deliveryChannels() : [];
-      if (parsed.answerSource) this.ingestion.ingest(parsed.event, channels, parsed.answerSource);
-      else this.ingestion.ingest(parsed.event, channels);
-    }
-    state.offset = start + lastNewline + 1;
-  }
-
-  private enqueue(path: string, createDeliveries: boolean, readLimit?: number, fromDiscovery = false): void {
-    if (fromDiscovery && this.discoveryPending.has(path)) return;
-    if (fromDiscovery) this.discoveryPending.add(path);
-    this.queue = this.queue.then(() => this.syncFile(path, createDeliveries, readLimit)).catch((error: unknown) => {
-      this.logger.warn(`Unable to read Codex session update: ${error instanceof Error ? error.message : String(error)}`);
-    }).finally(() => {
-      if (fromDiscovery) this.discoveryPending.delete(path);
-    });
-  }
-
-  private discoverFiles(): void {
+    if (!this.source.accepts(path)) return;
+    const { generation, root } = this.source;
+    const file = await openSessionFile(root, path);
     try {
-      for (const [path, size] of this.captureStartupFiles(this.config.codexSessionsPath)) {
-        const state = this.files.get(path);
-        if (state?.offset === size) continue;
-        if (!state) {
-          this.files.set(path, emptyFileState('', 0));
+      const stats = await file.stat();
+      const size = Math.min(stats.size, readLimit ?? stats.size);
+      const identity = fileIdentity(stats);
+      const previous = this.files.get(path);
+      let reset = !previous || previous.identity !== identity || size < previous.offset;
+      let head: Buffer | undefined;
+      if (!reset && previous?.head && previous.headLength) {
+        head = await this.readBytes(file, 0, Math.min(size, HEAD_BYTES));
+        reset = previous.head !== digest(head.subarray(0, previous.headLength));
+      }
+      if (!reset && previous?.anchor) {
+        const anchor = await this.readBytes(file, previous.offset - previous.anchor.length, previous.offset);
+        reset = !previous.anchor.equals(anchor);
+      }
+      if (generation !== this.source.generation) return;
+      const state: Cursor = !reset && previous
+        ? { ...previous, ownedTurnIds: new Set(previous.ownedTurnIds) }
+        : emptyFileState(identity, 0);
+      if (!reset && head && head.length > (state.headLength ?? 0)) {
+        state.head = digest(head);
+        state.headLength = head.length;
+      }
+      const key = digest(path);
+      const signature = 'codex-v1:' + (this.source.baselineAt ?? 0);
+      if (!previous && this.database) {
+        const saved = this.database.sessionFileCursor('codex', key);
+        if (saved && saved.signature === signature && saved.identity === identity
+          && Number.isSafeInteger(saved.offset) && saved.offset > 0 && saved.offset <= size) {
+          await this.restoreCursor(file, state, saved.offset, saved.digest);
+          if (generation !== this.source.generation) return;
         }
-        this.enqueue(path, true, undefined, true);
       }
-    } catch (error) {
-      this.logger.warn(`Unable to scan Codex sessions: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  private captureStartupFiles(root: string): Map<string, number> {
-    const files = new Map<string, number>();
-    const visit = (directory: string): void => {
-      let entries: Dirent[];
-      try {
-        entries = this.readDirectory(directory);
-      } catch (error) {
-        this.warnDiscoveryFailure('read directory', directory, error);
-        return;
-      }
-      for (const entry of entries) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) visit(path);
-        else if (entry.isFile() && extname(entry.name).toLowerCase() === '.jsonl') {
-          try {
-            files.set(path, this.fileSize(path));
-          } catch (error) {
-            this.warnDiscoveryFailure('inspect file', path, error);
+      let checkpoint: { offset: number; digest: string } | undefined;
+      const baseline = this.baselines.get(path);
+      const startupEnd = baseline && baseline.identity === identity && baseline.size <= size ? baseline.size : 0;
+      const skipThrough = baseline?.skip ? startupEnd : 0;
+      const cutoff = Math.max(this.cutoff, this.source.baselineAt ?? 0);
+      const parts: Buffer[] = [];
+      // An oversized unfinished line has no useful payload left. Retain the
+      // committed LF boundary separately and resume searching for its newline.
+      let position = state.oversizedThrough && size > state.oversizedThrough
+        ? state.oversizedThrough : state.offset;
+      let oversized = position > state.offset;
+      let skipped = false;
+      let preceding = !oversized && state.anchor ? state.anchor : Buffer.alloc(0);
+      while (position < size) {
+        const bytes = await this.readBytes(file, position, Math.min(size, position + READ_CHUNK));
+        if (!bytes.length) return;
+        const current = await verifySessionFile(root, path, file);
+        if (generation !== this.source.generation || current.size < size) return;
+        if (position === 0) {
+          state.headLength = Math.min(bytes.length, HEAD_BYTES);
+          state.head = digest(bytes.subarray(0, state.headLength));
+        }
+        // Keep the full trailing fingerprint even when LF is the first byte
+        // of a new chunk or the only byte appended since the previous read.
+        const tailAt = (end: number): Buffer => end >= TAIL_BYTES
+          ? bytes.subarray(end - TAIL_BYTES, end)
+          : Buffer.concat([preceding, bytes.subarray(0, end)]).subarray(-TAIL_BYTES);
+        let start = 0;
+        for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
+          const tail = bytes.subarray(start, end);
+          const tooLarge = oversized || position + end - state.offset > MAX_LINE_BYTES;
+          const line = tooLarge ? null : parts.length ? Buffer.concat([...parts, tail]) : tail;
+          oversized = false;
+          state.oversizedThrough = undefined;
+          parts.length = 0;
+          start = end + 1;
+          state.offset = position + start;
+          if (!line) {
+            skipped = true;
+            continue;
+          }
+          if (!line.length) continue;
+          const row = sessionRecord(line.toString('utf8'));
+          const parsed = applyCodexSessionLine(row, state);
+          if (state.offset <= skipThrough) continue;
+          if (parsed.suppressProvisional && parsed.sessionId) {
+            this.ingestion.suppressProvisionalFailures?.(parsed.client, parsed.sessionId);
+          }
+          if (!parsed.event) continue;
+          if (reset && (!baseline || state.offset <= startupEnd) && parsed.timestampMs !== null && parsed.timestampMs < cutoff) continue;
+          if (this.source.baselineAt && state.offset <= startupEnd && parsed.timestampMs === null) continue;
+          if (parsed.event.status === 'completed' && !this.source.matches(row)) continue;
+          const channels = createDeliveries && this.source.notify ? this.channels.deliveryChannels() : [];
+          if (parsed.answerSource) this.ingestion.ingest(parsed.event, channels, parsed.answerSource);
+          else this.ingestion.ingest(parsed.event, channels);
+          this.source.report({ lastMatchAt: new Date().toISOString() });
+          // A restart can safely rebuild this boundary from the owner alone.
+          // Never advance past an open turn or commit a position before ingest.
+          if (this.database && !state.startedTurnId && !state.startedAt && !state.ownedTurnIds.size
+            && !state.activeOwnedTurnId && !state.taskSummary && !state.answerSource) {
+            checkpoint = { offset: state.offset, digest: this.fingerprint(state, tailAt(start)) };
           }
         }
+        if (position + bytes.length - state.offset > MAX_LINE_BYTES) {
+          oversized = true;
+          parts.length = 0;
+          state.oversizedThrough = position + bytes.length;
+        } else if (start < bytes.length) {
+          parts.push(bytes.subarray(start));
+        }
+        if (start) state.anchor = Buffer.from(tailAt(start));
+        preceding = tailAt(bytes.length);
+        position += bytes.length;
       }
-    };
-    visit(root);
-    return files;
+      if (checkpoint && this.database) {
+        this.database.commitSessionFile('codex', key, {
+          ...checkpoint, identity, signature, size, baseline: 0, mtime: stats.mtimeMs,
+        }, [], () => undefined);
+      }
+      state.observedSize = size;
+      this.baselines.delete(path);
+      this.files.set(path, state);
+      this.reportFiles();
+      this.source.report({
+        lastReadAt: new Date().toISOString(),
+        diagnostic: skipped || oversized ? '单条记录超过 8 MiB，已跳过' : '',
+      });
+    } finally {
+      await file.close();
+    }
+  }
+
+  private fingerprint(state: Cursor, tail: Buffer): string {
+    return tail.length + ':' + state.headLength + ':' + digest(JSON.stringify([
+      state.head, digest(tail), state.sessionId, state.isFork, state.forkCreatedAtMs, state.client, state.isSubagent,
+    ]));
+  }
+
+  private async restoreCursor(file: FileHandle, state: Cursor, offset: number, stamp: string): Promise<void> {
+    const [tailLength, headLength] = stamp.split(':').map(Number);
+    if (!tailLength || tailLength > Math.min(TAIL_BYTES, offset) || !Number.isInteger(tailLength)
+      || !headLength || headLength > HEAD_BYTES || !Number.isInteger(headLength)) return;
+    // Owner metadata may include long instructions. A missing owner in this
+    // bounded prefix falls back to normal replay instead of guessing its ID.
+    const prefix = await this.readBytes(file, 0, Math.min(Math.max(offset, headLength), READ_CHUNK));
+    if (prefix.length < headLength) return;
+    const recovered: Cursor = emptyFileState(state.identity, offset);
+    let start = 0;
+    for (let end = prefix.indexOf(10); end >= 0 && end < offset; end = prefix.indexOf(10, start)) {
+      applyCodexSessionLine(prefix.toString('utf8', start, end), recovered);
+      if (recovered.ownerEstablished) break;
+      start = end + 1;
+    }
+    if (!recovered.ownerEstablished) return;
+    recovered.headLength = headLength;
+    recovered.head = digest(prefix.subarray(0, headLength));
+    recovered.anchor = await this.readBytes(file, offset - tailLength, offset);
+    if (recovered.anchor.at(-1) !== 10 || this.fingerprint(recovered, recovered.anchor) !== stamp) return;
+    Object.assign(state, recovered);
+  }
+
+  private reportFiles(): void {
+    this.source.report({ files: this.files.size + this.baselines.size });
+  }
+
+  private get queue(): Promise<void> {
+    return this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    while (this.reading.size) await Promise.all(this.reading.values());
+  }
+
+  private enqueue(path: string, fromDiscovery = false): void {
+    // Coalesce duplicate signals. A live write during a read needs one more pass.
+    if (fromDiscovery && this.reading.has(path)) return;
+    if (fromDiscovery) {
+      if (!this.live.has(path)) this.waiting.add(path);
+    } else {
+      this.waiting.delete(path);
+      this.live.add(path);
+    }
+    this.pump();
+  }
+
+  private pump(): void {
+    // A new completion must not wait for every recent file on a cold start.
+    this.schedule(this.live);
+    this.schedule(this.waiting);
+  }
+
+  private schedule(pending: Set<string>): void {
+    const { generation } = this.source;
+    for (const path of pending) {
+      // Independent files can overlap I/O. A single file always has one owner.
+      if (this.reading.size >= 3) return;
+      if (this.reading.has(path)) continue;
+      pending.delete(path);
+      const read = this.syncFile(path).catch((error: unknown) => {
+        if (generation !== this.source.generation || isTransientDiscoveryError(error)) return;
+        this.source.report({ diagnostic: '读取会话失败，稍后重试' });
+        this.logger.warn('Unable to read Codex session update');
+      }).finally(() => {
+        this.reading.delete(path);
+        this.pump();
+      });
+      this.reading.set(path, read);
+    }
+  }
+
+  private checkSize(path: string): void {
+    try {
+      const size = this.fileSize(path);
+      const baseline = this.baselines.get(path);
+      if (this.files.get(path)?.observedSize === size || (baseline?.skip && baseline.size === size)) return;
+      this.enqueue(path, true);
+    } catch (error) {
+      this.warnDiscoveryFailure('inspect file', error);
+    }
+  }
+
+  private discoverFiles(budget = Number.POSITIVE_INFINITY): void {
+    if (!this.source.enabled) return;
+    if (this.watcher instanceof CodexDirectoryWatcher) this.watcher.reconcile(this.source.root);
+    for (const path of this.active) this.checkSize(path);
+    this.scan ??= this.paths(this.source.root);
+    for (let i = 0; i < budget; i++) {
+      const next = this.scan.next();
+      if (next.done) {
+        this.scan = undefined;
+        break;
+      }
+      if (next.value && !this.active.has(next.value)) this.checkSize(next.value);
+    }
+  }
+
+  private *paths(directory: string): Generator<string | null> {
+    let entries: Dirent[];
+    try {
+      entries = this.readDirectory(directory);
+    } catch (error) {
+      this.warnDiscoveryFailure('read directory', error);
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      // Charge the scan budget for every entry. Ignored names and empty
+      // subtrees must not make a reconciliation tick walk the whole tree.
+      yield entry.isFile() && this.source.accepts(path) ? path : null;
+      if (entry.isDirectory() && this.source.recursive) {
+        if (this.watcher instanceof CodexDirectoryWatcher) this.watcher.reconcile(path);
+        yield* this.paths(path);
+      }
+    }
   }
 
   private readDirectory(directory: string): Dirent[] {
@@ -520,46 +477,15 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
     return statSync(path).size;
   }
 
-  private warnDiscoveryFailure(action: string, path: string, error: unknown): void {
+  private warnDiscoveryFailure(action: string, error: unknown): void {
     if (isTransientDiscoveryError(error)) return;
-    this.logger.warn(`Unable to ${action} while scanning Codex sessions (${path}): ${error instanceof Error ? error.message : String(error)}`);
+    this.source.report({ diagnostic: '文件扫描异常，稍后重试' });
+    this.logger.warn(`Unable to ${action} while scanning Codex sessions`);
   }
 
-  private async readFileOwner(path: string, state: FileState): Promise<void> {
-    const stream = createReadStream(path, { encoding: 'utf8' });
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        applyCodexSessionLine(line, state);
-        if (state.ownerEstablished) return;
-      }
-    } finally {
-      lines.close();
-      stream.destroy();
-    }
-  }
-
-  private async readContextBefore(path: string, end: number): Promise<Omit<FileState, 'identity' | 'offset'>> {
-    const state = emptyFileState('', 0);
-    const stream = createReadStream(path, { encoding: 'utf8', end: end - 1 });
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        applyCodexSessionLine(line, state);
-      }
-      const { identity: _identity, offset: _offset, ...context } = state;
-      return context;
-    } finally {
-      lines.close();
-      stream.destroy();
-    }
-  }
-
-  private async readBytes(path: string, start: number, end: number): Promise<Buffer> {
-    if (end <= start) return Buffer.alloc(0);
-    const chunks: Buffer[] = [];
-    const stream = createReadStream(path, { start, end: end - 1 });
-    for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    return Buffer.concat(chunks);
+  private async readBytes(file: FileHandle, start: number, end: number): Promise<Buffer> {
+    const buffer = Buffer.allocUnsafe(end - start);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+    return buffer.subarray(0, bytesRead);
   }
 }

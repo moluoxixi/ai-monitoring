@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Refresh, Setting } from '@element-plus/icons-vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { FolderOpened, Refresh, Setting } from '@element-plus/icons-vue'
 import type { DesktopIntegrations } from '../composables/useDesktopIntegrations'
 import type { ChannelStatus, DeviceInfo, ExtensionCard, NotificationSettings } from '../types/monitor'
 import ExtensionPanel from '../components/extensions/ExtensionPanel.vue'
@@ -26,11 +26,14 @@ const emit = defineEmits<{
   bind: [channel: string]
   unbind: [channel: string]
   scan: []
+  sourcesChanged: []
   savePreferences: [keys: string[]]
   saveNotificationSettings: [settings: NotificationSettings]
   setAutostart: [enabled: boolean]
 }>()
 
+const SessionSourcesView = defineAsyncComponent(() => import('./SessionSourcesView.vue'))
+const sourceEditorOpen = ref(false)
 const mode = ref<'detected' | 'all'>('detected')
 const active = ref(props.selectedKey || '')
 const preferenceDraft = ref<string[]>([])
@@ -50,7 +53,9 @@ const selected = computed(() => displayedExtensions.value.find(item => item.key 
 const scanTime = computed(() => props.scannedAt
   ? new Date(props.scannedAt).toLocaleString('zh-CN', { hour12: false })
   : '尚未扫描')
-const scanSummary = computed(() => props.scanStatus === 'unavailable'
+const scanSummary = computed(() => !props.scannedAt && props.scanScope === 'host'
+  ? '会话监听独立运行，可按需扫描平台'
+  : props.scanStatus === 'unavailable'
   ? '无法扫描宿主机，已显示全部支持平台'
   : props.scanStatus === 'degraded'
     ? `扫描部分可用 · ${scanTime.value}`
@@ -80,7 +85,13 @@ const saveLimits = () => emit('saveNotificationSettings', {
 </script>
 
 <template>
-  <section class="extension-workspace">
+  <SessionSourcesView
+    v-if="sourceEditorOpen"
+    :visible-extensions="visibleExtensions"
+    @close="sourceEditorOpen = false"
+    @changed="emit('sourcesChanged')"
+  />
+  <section v-else class="extension-workspace">
     <div class="extension-toolbar">
       <el-radio-group v-model="mode" size="small" aria-label="平台显示范围">
         <el-radio-button value="detected">已检测 {{ detectedCount }}</el-radio-button>
@@ -88,6 +99,7 @@ const saveLimits = () => emit('saveNotificationSettings', {
       </el-radio-group>
       <span class="scan-meta"><span class="device-pill">{{ device.label }}<i v-if="device.container"> · 容器</i></span> {{ scanSummary }}</span>
       <div class="extension-toolbar-actions">
+        <el-button :icon="FolderOpened" @click="sourceEditorOpen = true">会话来源</el-button>
         <el-tooltip content="重新扫描" placement="bottom">
           <el-button :icon="Refresh" circle :loading="saving" aria-label="重新扫描" @click="emit('scan')" />
         </el-tooltip>

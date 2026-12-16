@@ -28,7 +28,7 @@ export class PlatformReplyDispatcherService {
         text,
       });
     }
-    if (['claude-cli', 'claude-desktop'].includes(route.client)) {
+    if (route.client === 'claude-cli' || route.client === 'claude-desktop') {
       const originalSessionId = route.metadata.session_id;
       if (
         typeof originalSessionId !== 'string'
@@ -39,6 +39,7 @@ export class PlatformReplyDispatcherService {
       }
       const cwd = typeof route.metadata.cwd === 'string' ? route.metadata.cwd.trim() : '';
       return this.claude.dispatch({
+        client: route.client,
         sessionId: route.reply_thread_id?.trim() || originalSessionId.trim(),
         text,
         ...(cwd ? { cwd } : {}),

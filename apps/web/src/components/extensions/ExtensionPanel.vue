@@ -20,6 +20,7 @@ const capabilities = computed(() => [
   ['Trace', props.extension.adapter.capabilities.tracing],
 ].filter((item): item is [string, true] => item[1] === true))
 const runtimeState = computed(() => {
+  if (props.extension.runtime === 'custom' && !props.extension.adapter.active) return props.extension.detected ? '已停用' : '历史来源'
   if (props.extension.monitorVerified) return '已验证可用'
   if (props.extension.monitorConfigured) return '已配置，等待真实事件'
   if (props.extension.detected) return '已检测，待接入'
@@ -27,12 +28,13 @@ const runtimeState = computed(() => {
   return '未检测到'
 })
 const runtimeStateClass = computed(() => {
+  if (props.extension.runtime === 'custom' && !props.extension.adapter.active) return 'unavailable'
   if (props.extension.monitorVerified) return 'verified'
   if (props.extension.monitorConfigured) return 'configured'
   if (props.extension.detected) return 'detected'
   return 'unavailable'
 })
-const runtimeLabel = computed(() => ({ cli: 'CLI', desktop: 'Desktop', quest: 'Quest' })[props.extension.runtime])
+const runtimeLabel = computed(() => ({ cli: 'CLI', desktop: 'Desktop', quest: 'Quest', custom: '自定义' })[props.extension.runtime])
 </script>
 
 <template>
@@ -50,7 +52,7 @@ const runtimeLabel = computed(() => ({ cli: 'CLI', desktop: 'Desktop', quest: 'Q
           </span>
         </div>
       </div>
-      <div class="extension-actions">
+      <div v-if="extension.runtime !== 'custom'" class="extension-actions">
         <el-button
           type="primary"
           :icon="Bell"

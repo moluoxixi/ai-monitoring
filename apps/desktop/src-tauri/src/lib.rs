@@ -419,6 +419,7 @@ fn launch_server(
         .arg(entry)
         .current_dir(&resources)
         .env("AIMONITOR_HOST", "127.0.0.1")
+        .env("AIMONITOR_DESKTOP_PICKER", "1")
         .env("AIMONITOR_PORT", port.to_string())
         .env("AIMONITOR_RESOURCE_ROOT", &resources)
         .env("AIMONITOR_PROJECT_ROOT", &resources)

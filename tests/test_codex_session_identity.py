@@ -82,6 +82,39 @@ def test_does_not_accept_a_filename_substring_with_a_different_session_id(tmp_pa
     assert is_subagent_session("foo", tmp_path) is False
 
 
+def test_fork_uses_its_own_id_and_ignores_copied_parent_meta(tmp_path):
+    directory = tmp_path / "sessions"
+    directory.mkdir()
+    # Both IDs occur in the filename, so both lookups probe this file directly.
+    rows = [
+        {"type": "session_meta", "payload": {"id": " ", "source": "cli"}},
+        {"type": "session_meta", "payload": {
+            "id": " Branch ", "session_id": "root", "forked_from_id": "root",
+            "source": "vscode", "originator": "Codex Desktop", "thread_source": "cli",
+        }},
+        {"type": "session_meta", "payload": {"id": "root", "source": "cli"}},
+    ]
+    (directory / "rollout-root-Branch.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
+    assert session_kind("Branch", tmp_path) == "codex-desktop"
+    assert session_kind("root", tmp_path) is None
+
+
+def test_index_uses_current_id_even_if_numeric_zero(tmp_path):
+    _write_session(tmp_path, "other", {"id": 0, "session_id": "legacy", "source": "cli"})
+
+    assert session_kind("0", tmp_path) == "codex-cli"
+    assert session_kind("legacy", tmp_path) is None
+
+
+def test_unusable_current_id_falls_back_to_legacy_session_id(tmp_path):
+    _write_session(tmp_path, "legacy", {"id": True, "source": "cli"})
+
+    assert session_kind("legacy", tmp_path) == "codex-cli"
+
+
 def test_finds_parent_thread_id_in_a_child_rollout_header(tmp_path):
     path = tmp_path / "sessions" / "2026"
     path.mkdir(parents=True)

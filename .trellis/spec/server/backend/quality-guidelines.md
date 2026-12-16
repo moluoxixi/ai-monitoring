@@ -686,6 +686,60 @@ schtasks.exe /Create /SC ONLOGON /TR `
 
 ---
 
+## Local session file sources
+
+### Scope / Trigger
+
+Apply this contract when changing the dashboard rule editor, session source API, desktop picker, file readers, or ingestion and delivery identities.
+
+### Signatures
+
+- `GET /api/session-sources` returns `{roots,sources,canPickDirectory}`. Use `PUT` on the same route with `{rule,rootId,enabled,notify?,id?,revision?}`. Both identity and revision are required for edits.
+- `POST /api/session-sources/preview` accepts `{rule,filename,sample}`. The filename is relative. Preview only parses the supplied text.
+- `POST /api/session-sources/pick-directory` accepts no path. `DELETE /api/session-sources/:id?revision=N` retires a custom source.
+- `GET /api/events/changes` is an authenticated SSE invalidation hint. Fetch the normal filtered views after a change.
+
+### Contracts
+
+- Register sources before opening SQLite so first install can be distinguished from a preexisting database. Default to Codex on new installs and honor explicit opt-ins. Commit the revision by atomic rename before publishing it to readers.
+- A portable rule cannot grant filesystem access. Bind `rootId` to the exact canonical path from `AIMONITOR_SESSION_ROOTS`, a matching built-in root, or a confirmed local picker. Recheck the open file and the current reader generation before writing.
+- A custom source has a server-issued `custom-<uuid>` key, no reply route and external delivery off by default. Do not accept this identity from HTTP event producers. Preview samples must stay out of the database, configuration and logs.
+- Commit custom event identity, outbox and cursor together. Only checkpoint Codex after successful ingestion with no pending turn. Replaying a turn cannot enqueue another delivery. Never infer completion from silence.
+
+### Validation & Error Matrix
+
+| Condition | Outcome |
+| --- | --- |
+| Invalid fields, unmatched grant, built-in delete | 400 |
+| Failed token check or disallowed local access | 401 or 403 |
+| Unknown source | 404 |
+| Stale revision, overlapping active patterns or busy picker | 409 |
+| Preview text over 1 MiB or 1,000 records | 400 within the 3 MiB request limit |
+| Corrupt document or failed persistence | 503 on write, preserve the original document |
+
+### Good / Base / Bad Cases
+
+- Good — a JSONL header provides `@first.sessionId` and a later row provides a distinct turn ID with boolean `true`.
+- Base — an existing completed snapshot establishes a baseline. A later new turn generates one event.
+- Bad — the string `"true"` does not match boolean `true`. A tool completion cannot bypass a built-in terminal check.
+
+### Tests Required
+
+Exercise real temporary files and SQLite for partial lines, replacement, restart, stale readers, disabled sources and deduplication. Check typed preview parity, denied paths, revision conflicts, and a preview request above 100 KiB followed by an ordinary JSON save on the same Nest instance.
+
+### Wrong vs Correct
+
+Mounting a bare named Express JSON parser on a single route can make Nest skip registering its default parser for every other route. Keep Nest defaults and scope the larger preview limit inside a router.
+
+```typescript
+// Wrong
+app.use('/api/session-sources/preview', json({ limit: '3mb' }));
+// Correct
+app.use(Router().post('/api/session-sources/preview', json({ limit: '3mb' })));
+```
+
+---
+
 ## Code Review Checklist
 
 <!-- What reviewers should check -->

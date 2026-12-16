@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
+import { codexTerminalKeys } from '../events/codex-terminal-identity';
 import { ExtensionsService } from '../extensions/extensions.service';
 import type {
   DeliveryRow,
@@ -16,6 +17,19 @@ import type {
 import { MAX_ANSWER_TEXT_LENGTH, truncateTail } from '../utils/event-text';
 
 export const utcNow = (): string => new Date().toISOString().replace(/\.\d{3}Z$/, '+00:00');
+
+type StoredEvent = Pick<EventRow, 'id' | 'source_event_id' | 'source' | 'client' | 'kind' | 'status' | 'message'>
+  & { metadata_json: string; answer_text: string | null };
+
+export interface SessionFileCursor {
+  signature: string;
+  identity: string;
+  offset: number;
+  baseline: number;
+  digest: string;
+  size: number;
+  mtime: number;
+}
 
 const parseMetadata = (value: unknown): Record<string, unknown> => {
   if (typeof value !== 'string') return {};
@@ -61,16 +75,72 @@ export class DatabaseService implements OnModuleDestroy {
     this.db.close();
   }
 
+  sessionFileCursor(client: string, file: string): SessionFileCursor | undefined {
+    return this.db.prepare(`
+      SELECT signature, identity, offset, baseline, digest, size, mtime
+      FROM session_file_cursors WHERE client = ? AND file = ?
+    `).get(client, file) as SessionFileCursor | undefined;
+  }
+
+  /** Baselines, event inserts, outbox rows and cursor advancement share one transaction.
+   * Only fingerprints are retained for historical turns. No sample text is stored. */
+  commitSessionFile(
+    client: string, file: string, cursor: SessionFileCursor,
+    matches: Array<{ key: string; history: boolean; hasAnswer: boolean }>,
+    ingest: (index: number, enrichOnly: boolean) => void,
+  ): void {
+    this.db.transaction(() => {
+      if (matches.length) {
+        const remember = this.db.prepare(`
+          INSERT OR IGNORE INTO session_file_terminals (client, key, needs_answer) VALUES (?, ?, ?)
+        `);
+        const enrich = this.db.prepare(`
+          UPDATE session_file_terminals SET needs_answer = 0 WHERE client = ? AND key = ? AND needs_answer = 1
+        `);
+        matches.forEach(({ key, history, hasAnswer }, index) => {
+          const fresh = remember.run(client, key, !history && !hasAnswer ? 1 : 0).changes > 0;
+          if (history) return;
+          if (fresh || (hasAnswer && enrich.run(client, key).changes > 0)) ingest(index, !fresh);
+        });
+      }
+      this.db.prepare(`
+        INSERT OR REPLACE INTO session_file_cursors
+          (client, file, signature, identity, offset, baseline, digest, size, mtime)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(client, file, cursor.signature, cursor.identity, cursor.offset, cursor.baseline, cursor.digest, cursor.size, cursor.mtime);
+    })();
+  }
+
   insertEvent(event: NormalizedEvent, channels: string[], deliveryDelayMs = 0): [number, boolean, number] {
     return this.db.transaction((): [number, boolean, number] => {
-      const existing = this.db.prepare('SELECT id, message, metadata_json, answer_text FROM events WHERE source_event_id = ?').get(event.source_event_id) as { id: number; message: string; metadata_json: string; answer_text: string | null } | undefined;
+      const aliases = codexTerminalKeys(event);
+      const keys = aliases?.keys ?? [event.source_event_id];
+      const candidates = this.db.prepare(`
+        SELECT id, source_event_id, source, client, kind, status, message, metadata_json, answer_text
+        FROM events WHERE source_event_id IN (${keys.map(() => '?').join(',')})
+      `).all(...keys) as StoredEvent[];
+      const sourceEventId = aliases && event.source === 'codex-session'
+        && candidates.some(row => row.source_event_id === event.source_event_id && row.client !== event.client)
+        ? aliases.fallback : event.source_event_id;
+      const existing = candidates.find(row => row.source_event_id === sourceEventId)
+        ?? (aliases && candidates.find(row => row.client === event.client
+          && codexTerminalKeys({ ...row, metadata: parseMetadata(row.metadata_json) })));
       if (existing) {
+        // HTTP-only events keep their scoped key until the file confirms
+        // ownership. Preserve row IDs, replies and pending/sent deliveries.
+        if (aliases && event.source === 'codex-session' && existing.source_event_id !== sourceEventId) {
+          this.db.prepare('UPDATE events SET source_event_id = ?, source = ?, kind = ? WHERE id = ?')
+            .run(sourceEventId, event.source, event.kind, existing.id);
+        }
         const currentMetadata = parseMetadata(existing.metadata_json);
-        const additions = ['task_summary', 'failure_message'].reduce<Record<string, string>>((result, key) => {
+        const additions = ['task_summary', 'failure_message'].reduce<Record<string, unknown>>((result, key) => {
           const value = event.metadata[key];
           if (typeof value === 'string' && value && typeof currentMetadata[key] !== 'string') result[key] = value;
           return result;
         }, {});
+        if (aliases && event.source === 'codex-session' && event.metadata.timing && !currentMetadata.timing) {
+          additions.timing = event.metadata.timing;
+        }
         const answerText = event.status === 'completed' && typeof event.metadata.answer_text === 'string'
           ? truncateTail(event.metadata.answer_text, MAX_ANSWER_TEXT_LENGTH)
           : '';
@@ -89,6 +159,9 @@ export class DatabaseService implements OnModuleDestroy {
             existing.id,
           );
         }
+        // A later answer or replay must not forward a previously local event
+        // when the source's subscriptions have since changed.
+        if (event.source === 'custom-session' || aliases) return [existing.id, false, 0];
         const delivery = this.db.prepare(
           'INSERT OR IGNORE INTO deliveries (event_id, channel, next_attempt_at) VALUES (?, ?, ?)',
         );
@@ -104,7 +177,7 @@ export class DatabaseService implements OnModuleDestroy {
           (source_event_id, source, client, kind, status, title, message, error_code, metadata_json, answer_text, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        event.source_event_id,
+        sourceEventId,
         event.source,
         event.client,
         event.kind,
@@ -218,12 +291,15 @@ export class DatabaseService implements OnModuleDestroy {
     return row?.active === 1;
   }
 
-  countEvents(client: string): number {
-    const resolved = this.extensions.resolve(client);
-    const predicate = resolved === 'other' ? 'lower(client) = lower(?)' : 'ai_client_key(client) = ?';
-    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM events WHERE ${predicate}`)
-      .get(resolved === 'other' ? client : resolved) as { count: number };
-    return row.count;
+  countEventsByClient(): Map<string, number> {
+    const rows = this.db.prepare('SELECT client, COUNT(*) AS count FROM events GROUP BY client')
+      .all() as Array<{ client: string; count: number }>;
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const key = this.extensions.resolve(row.client);
+      counts.set(key, (counts.get(key) ?? 0) + row.count);
+    }
+    return counts;
   }
 
   listDeliveries(limit = 100, client?: string): DeliveryRow[] {
@@ -484,7 +560,17 @@ export class DatabaseService implements OnModuleDestroy {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_events_client ON events(client);
       CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
+      CREATE TABLE IF NOT EXISTS session_file_cursors (
+        client TEXT NOT NULL, file TEXT NOT NULL, signature TEXT NOT NULL, identity TEXT NOT NULL,
+        offset INTEGER NOT NULL, baseline INTEGER NOT NULL, digest TEXT NOT NULL,
+        size INTEGER NOT NULL, mtime REAL NOT NULL, PRIMARY KEY(client, file)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS session_file_terminals (
+        client TEXT NOT NULL, key TEXT NOT NULL, needs_answer INTEGER NOT NULL,
+        PRIMARY KEY(client, key)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS deliveries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -582,9 +668,11 @@ export class DatabaseService implements OnModuleDestroy {
 
   private deliveryRow(row: Record<string, unknown>, includeAnswerText = false): DeliveryRow {
     const { metadata_json, answer_text, reply_token, reply_expires_at, reply_thread_id: _replyThreadId, ...rest } = row;
+    const client = this.extensions.resolve(typeof rest.client === 'string' ? rest.client : null);
     return {
       ...rest,
-      client: typeof rest.client === 'string' ? this.extensions.resolve(rest.client) : rest.client,
+      client,
+      ...(includeAnswerText && client.startsWith('custom-') ? { client_label: this.extensions.get(client).label } : {}),
       ...(includeAnswerText && typeof answer_text === 'string' && answer_text ? { answer_text } : {}),
       ...(includeAnswerText ? {
         reply_token: typeof reply_token === 'string' ? reply_token : null,

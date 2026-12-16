@@ -1,8 +1,11 @@
-import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
+import { readSessionFileSync } from '../session-sources/safe-file';
+import { matchesFile } from '../session-sources/session-rule';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
 import type { ReplyDispatchResult } from './reply-dispatch.types';
 import { StreamJsonCliReplyRunner, type StreamJsonCliProcessFactory } from './stream-json-cli-reply.service';
 
@@ -20,7 +23,7 @@ export const qoderProcessInvocation = (
   platform: NodeJS.Platform = process.platform,
   comSpec = process.env.ComSpec,
 ): { command: string; args: string[] } => {
-  if (platform !== 'win32' || !['qoder', 'qodercli', 'qoder.cmd', 'qodercli.cmd'].includes(basename(command).toLowerCase())) {
+  if (platform !== 'win32' || !['qoder', 'qodercli', 'qoder.cmd', 'qodercli.cmd'].includes(win32.basename(command).toLowerCase())) {
     return { command, args: [...args] };
   }
   if (!command.toLowerCase().endsWith('.cmd')) return { command, args: [...args] };
@@ -45,6 +48,7 @@ export class QoderCliReplyService implements OnModuleDestroy {
   constructor(
     private readonly config: AppConfigService,
     @Inject(QODER_PROCESS_FACTORY) processFactory: QoderProcessFactory,
+    @Optional() private readonly sources?: SessionSourcesService,
   ) { this.runner = new StreamJsonCliReplyRunner(new Logger(QoderCliReplyService.name), processFactory); }
 
   dispatch(input: QoderReplyDispatchInput): Promise<ReplyDispatchResult> {
@@ -63,16 +67,23 @@ export class QoderCliReplyService implements OnModuleDestroy {
   private resolveReplyCwd(configuredCwd: string | undefined, sessionId: string): string {
     const normalized = configuredCwd?.trim();
     if (normalized && isAbsolute(normalized)) return resolve(normalized);
+    const source = this.sources?.get('qoder-cli');
+    if (this.sources && !source?.enabled) return this.config.projectRoot;
+    const root = source?.rule.root ?? this.config.qoderSessionsPath;
     if (/^[A-Za-z0-9._-]+$/.test(sessionId)) {
       try {
+        if (source && relative(root, realpathSync.native(root))) return this.config.projectRoot;
         const find = (directory: string): string => {
           for (const entry of readdirSync(directory, { withFileTypes: true })) {
             const path = join(directory, entry.name);
             if (entry.isDirectory()) {
+              if (source && !source.rule.pattern.startsWith('**/')) continue;
               const found = find(path);
               if (found) return found;
             } else if (entry.isFile() && entry.name.toLowerCase() === `${sessionId}.jsonl`.toLowerCase()) {
-              for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
+              if (source && !matchesFile(source.rule, relative(root, path))) continue;
+              const bytes = source ? readSessionFileSync(root, path) : readFileSync(path);
+              for (const line of bytes.toString('utf8').split(/\r?\n/)) {
                 try {
                   const item = JSON.parse(line) as Record<string, unknown>;
                   if (typeof item.cwd === 'string' && isAbsolute(item.cwd.trim())) return resolve(item.cwd.trim());
@@ -82,7 +93,7 @@ export class QoderCliReplyService implements OnModuleDestroy {
           }
           return '';
         };
-        const found = find(this.config.qoderSessionsPath);
+        const found = find(root);
         if (found) return found;
       } catch { /* use project-root compatibility fallback */ }
     }

@@ -21,20 +21,26 @@ export const useMonitor = () => {
   const loading = ref(true)
   const refreshing = ref(false)
   const error = ref('')
-  let timer: number | undefined
+  let poll: number | undefined
+  let coalesce: number | undefined
+  let stream: EventSource | undefined
+  let connected = false
+  let disposed = false
+  let active: Promise<void> | undefined
+  let queued = false
   let eventHistoryInitialized = false
   const seenEventIds = new Set<number>()
 
   const extensions = computed(() => extensionPayload.value.extensions)
   const channels = computed(() => extensionPayload.value.channels)
 
-  const refresh = async (quiet = false) => {
-    if (!quiet) refreshing.value = true
+  const readSnapshot = async () => {
     try {
       const [nextStats, nextEvents, nextDeliveries, nextExtensions, nextNotificationSettings] = await Promise.all([
         monitorApi.stats(), monitorApi.events(100), monitorApi.deliveries(200), monitorApi.extensions(),
         monitorApi.notificationSettings().catch(() => notificationSettings.value),
       ])
+      if (disposed) return
       stats.value = nextStats
       const deliveryByEvent = new Map<number, Delivery[]>()
       for (const delivery of nextDeliveries) {
@@ -58,11 +64,13 @@ export const useMonitor = () => {
           delivery_time: deliveryTime,
         }
       })
-      if (eventHistoryInitialized) {
-        const freshEvents = enrichedEvents.filter(event => !seenEventIds.has(event.id))
-        void Promise.all(freshEvents.map(event => desktop.notifyTerminalEvent(event)))
+      const visible = new Set(nextExtensions.visibleExtensions)
+      for (const event of enrichedEvents) {
+        if (eventHistoryInitialized && !seenEventIds.has(event.id) && visible.has(event.client)) {
+          void desktop.notifyTerminalEvent(event)
+        }
+        seenEventIds.add(event.id)
       }
-      enrichedEvents.forEach(event => seenEventIds.add(event.id))
       if (seenEventIds.size > 1000) {
         seenEventIds.clear()
         enrichedEvents.forEach(event => seenEventIds.add(event.id))
@@ -73,18 +81,69 @@ export const useMonitor = () => {
       notificationSettings.value = nextNotificationSettings
       error.value = ''
     } catch (reason) {
-      error.value = reason instanceof Error ? reason.message : '数据加载失败'
+      if (!disposed) error.value = reason instanceof Error ? reason.message : '数据加载失败'
     } finally {
-      loading.value = false
+      if (!disposed) loading.value = false
+    }
+  }
+
+  // Serialise manual, periodic and live updates. A change during a read needs one more snapshot.
+  const drain = async () => {
+    try {
+      do {
+        queued = false
+        await readSnapshot()
+      } while (queued && !disposed)
+    } finally {
+      active = undefined
       refreshing.value = false
     }
+  }
+  const refresh = (quiet = false) => {
+    if (disposed) return Promise.resolve()
+    window.clearTimeout(coalesce)
+    coalesce = undefined
+    if (!quiet) refreshing.value = true
+    if (active) queued = true
+    else active = drain()
+    return active
+  }
+
+  // The stream carries invalidation signals only. Always use the authenticated API for content.
+  const signal = () => {
+    if (!disposed && coalesce === undefined) {
+      coalesce = window.setTimeout(() => void refresh(true), 100)
+    }
+  }
+  const setPolling = (online: boolean) => {
+    if (disposed || (poll !== undefined && connected === online)) return
+    connected = online
+    window.clearInterval(poll)
+    poll = window.setInterval(() => void refresh(true), online ? 45_000 : 15_000)
   }
 
   onMounted(() => {
     void refresh()
-    timer = window.setInterval(() => void refresh(true), 15_000)
+    setPolling(false)
+    if (typeof EventSource === 'undefined') return
+    try {
+      stream = new EventSource('/api/events/changes')
+      stream.onopen = () => {
+        setPolling(true)
+        signal() // Catch up across the initial connection gap and every reconnect.
+      }
+      stream.onmessage = signal
+      stream.onerror = () => setPolling(false)
+    } catch {
+      // Some webviews disallow EventSource. Polling remains active.
+    }
   })
-  onBeforeUnmount(() => window.clearInterval(timer))
+  onBeforeUnmount(() => {
+    disposed = true
+    window.clearInterval(poll)
+    window.clearTimeout(coalesce)
+    stream?.close()
+  })
 
   return { stats, events, extensions, channels, extensionPayload, notificationSettings, loading, refreshing, error, refresh, desktop }
 }

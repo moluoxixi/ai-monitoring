@@ -9,12 +9,14 @@ import { DeliveriesModule } from './deliveries/deliveries.module';
 import { EventsModule } from './events/events.module';
 import { ExtensionsController } from './extensions/extensions.controller';
 import { ExtensionsModule } from './extensions/extensions.module';
+import { SessionSourcesModule } from './session-sources/session-sources.module';
 import { SettingsModule } from './settings/settings.module';
 import { RepliesModule } from './replies/replies.module';
 
 @Module({
   imports: [
     ConfigModule,
+    SessionSourcesModule,
     SettingsModule,
     AuthModule,
     ScheduleModule.forRoot(),

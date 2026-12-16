@@ -1,9 +1,10 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { load as parseYaml } from 'js-yaml';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
 import { AppConfigService } from '../config/app-config.service';
 import { hasClaudeDesktopEntrypoint } from '../events/claude-desktop-transcript';
 import type { DeviceInfo, ExtensionRuntimeState } from './extension.types';
@@ -165,12 +166,15 @@ export class PlatformScannerService implements OnModuleInit {
     platforms: emptyPlatforms(),
   };
 
-  constructor(private readonly config: AppConfigService) {
-    void this.config;
-  }
+  constructor(
+    private readonly config: AppConfigService,
+    @Optional() private readonly sources?: SessionSourcesService,
+  ) {}
 
   onModuleInit(): void {
-    this.scan();
+    // Fresh installations can use configured files without spawning host probes.
+    // The dashboard still offers an explicit full scan.
+    if (!this.sources || this.sources.legacyAutoStart) this.scan();
   }
 
   snapshot(): PlatformScanSnapshot {
@@ -220,7 +224,7 @@ export class PlatformScannerService implements OnModuleInit {
           const appxPackageFound = probe.appxPackageNames?.some((name) => appxResult.value.has(name.toLowerCase())) || false;
           const installedProductFound = probe.installedProductNames?.some((name) => productResult.value.has(name.toLowerCase())) || false;
           const monitorConfigured = key === 'codex-desktop'
-            ? this.hasSessionFile(this.config.codexSessionsPath)
+            ? this.sources ? !!this.sources.get('codex')?.enabled : this.hasSessionFile(this.config.codexSessionsPath)
             : this.monitorConfigured(key, probe);
           const detectionSignals = [
             ...((key.endsWith('-cli') && (commandAvailable || executableFound)) ? ['cli'] : []),
@@ -347,6 +351,9 @@ export class PlatformScannerService implements OnModuleInit {
     if (key === 'claude-cli') {
       return probe.monitorPaths.some((path) => this.jsonHooksConfigured(path, 'claude_event_adapter.py', ['Stop', 'StopFailure', 'PostToolUseFailure']));
     }
+    if (this.sources && (key === 'claude-desktop' || key === 'qoder-cli')) {
+      return this.sources.get(key)?.enabled === true;
+    }
     if (key === 'claude-desktop') {
       return this.hasClaudeDesktopTranscript(this.config.claudeDesktopTranscriptsPath);
     }
@@ -402,7 +409,7 @@ export class PlatformScannerService implements OnModuleInit {
       const document = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
       const hooks = document.hooks;
       if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return false;
-      const adapterPath = join(this.config.projectRoot, 'scripts', 'hooks', adapterName).toLowerCase();
+      const adapterPath = join(this.config.projectRoot, 'scripts', 'hooks', adapterName);
       if (!existsSync(adapterPath)) return false;
       const required = requiredCommandFragment.toLowerCase().replace(/\s+/g, ' ').trim();
       const forbidden = forbiddenCommandFragment.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -442,7 +449,7 @@ export class PlatformScannerService implements OnModuleInit {
         ? document.hooks
         : undefined;
       if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return false;
-      const adapterPath = join(this.config.projectRoot, 'scripts', 'hooks', 'hermes_event_adapter.py').toLowerCase();
+      const adapterPath = join(this.config.projectRoot, 'scripts', 'hooks', 'hermes_event_adapter.py');
       const configured = ['on_session_end', 'api_request_error'].every((event) => {
         const entries = (hooks as Record<string, unknown>)[event];
         return Array.isArray(entries) && entries.some((entry) => {

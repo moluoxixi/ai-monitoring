@@ -1,0 +1,220 @@
+{
+  "first": {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "scan": {
+          "files": 100,
+          "full": {
+            "n": 20,
+            "medianMs": 1.27,
+            "p95Ms": 2.63,
+            "maxMs": 3.18
+          },
+          "stat32": {
+            "n": 20,
+            "medianMs": 0.1,
+            "p95Ms": 0.17,
+            "maxMs": 1.97
+          }
+        },
+        "current": {
+          "readyMs": 73.64,
+          "n": 40,
+          "medianMs": 103.12,
+          "p95Ms": 104.7,
+          "maxMs": 108.39
+        },
+        "chokidar": {
+          "readyMs": 13.18,
+          "n": 40,
+          "medianMs": 12.94,
+          "p95Ms": 40.88,
+          "maxMs": 41.98
+        },
+        "directory": {
+          "readyMs": 1.24,
+          "n": 40,
+          "medianMs": 11.5,
+          "p95Ms": 12.62,
+          "maxMs": 22.79
+        },
+        "notify": {
+          "n": 40,
+          "medianMs": 66.44,
+          "p95Ms": 85.38,
+          "maxMs": 126.88
+        },
+        "probes": {
+          "dualSourceKeys": [
+            "v1:codex:codex-cli:00000000-0000-4000-8000-123456789abc:dual-source:completed",
+            "00000000-0000-4000-8000-123456789abc:dual-source:completed"
+          ],
+          "deliveries": 2,
+          "forkThread": "root",
+          "large": {
+            "size": 34521500,
+            "firstReadMs": 101.58,
+            "recovered": [
+              "late"
+            ]
+          }
+        }
+      },
+      {
+        "scan": {
+          "files": 10000,
+          "full": {
+            "n": 20,
+            "medianMs": 41.8,
+            "p95Ms": 60.17,
+            "maxMs": 75.86
+          },
+          "stat32": {
+            "n": 20,
+            "medianMs": 0.08,
+            "p95Ms": 0.15,
+            "maxMs": 0.17
+          }
+        },
+        "current": {
+          "readyMs": 2556.04,
+          "n": 40,
+          "medianMs": 110.1,
+          "p95Ms": 121.11,
+          "maxMs": 203.71
+        },
+        "chokidar": {
+          "readyMs": 691.74,
+          "n": 40,
+          "medianMs": 15.36,
+          "p95Ms": 40.99,
+          "maxMs": 41.56
+        },
+        "directory": {
+          "readyMs": 19.91,
+          "n": 40,
+          "medianMs": 11.59,
+          "p95Ms": 12.89,
+          "maxMs": 15.23
+        },
+        "notify": {
+          "n": 40,
+          "medianMs": 95.03,
+          "p95Ms": 108.56,
+          "maxMs": 116.03
+        }
+      }
+    ]
+  },
+  "repeat": {
+    "platform": "linux",
+    "node": "v24.22.3",
+    "results": [
+      {
+        "scan": {
+          "files": 100,
+          "full": {
+            "n": 20,
+            "medianMs": 0.95,
+            "p95Ms": 5.75,
+            "maxMs": 5.88
+          },
+          "stat32": {
+            "n": 20,
+            "medianMs": 0.06,
+            "p95Ms": 0.6,
+            "maxMs": 1.73
+          }
+        },
+        "current": {
+          "readyMs": 73.15,
+          "n": 40,
+          "medianMs": 102.85,
+          "p95Ms": 112.01,
+          "maxMs": 152.73
+        },
+        "chokidar": {
+          "readyMs": 13.39,
+          "n": 40,
+          "medianMs": 19.04,
+          "p95Ms": 40.66,
+          "maxMs": 41.18
+        },
+        "directory": {
+          "readyMs": 16.19,
+          "n": 40,
+          "medianMs": 11.58,
+          "p95Ms": 14.27,
+          "maxMs": 18.58
+        },
+        "notify": {
+          "n": 40,
+          "medianMs": 64.38,
+          "p95Ms": 80.68,
+          "maxMs": 92.38
+        },
+        "probes": {
+          "dualSourceKeys": [
+            "v1:codex:codex-cli:00000000-0000-4000-8000-123456789abc:dual-source:completed",
+            "00000000-0000-4000-8000-123456789abc:dual-source:completed"
+          ],
+          "deliveries": 2,
+          "forkThread": "root",
+          "large": {
+            "size": 34521500,
+            "firstReadMs": 84.49,
+            "recovered": [
+              "late"
+            ]
+          }
+        }
+      },
+      {
+        "scan": {
+          "files": 10000,
+          "full": {
+            "n": 20,
+            "medianMs": 41.5,
+            "p95Ms": 59.53,
+            "maxMs": 77.55
+          },
+          "stat32": {
+            "n": 20,
+            "medianMs": 0.08,
+            "p95Ms": 0.2,
+            "maxMs": 0.23
+          }
+        },
+        "current": {
+          "readyMs": 2386.79,
+          "n": 40,
+          "medianMs": 102.85,
+          "p95Ms": 105.23,
+          "maxMs": 136.13
+        },
+        "chokidar": {
+          "readyMs": 600.26,
+          "n": 40,
+          "medianMs": 13.1,
+          "p95Ms": 42.99,
+          "maxMs": 52.47
+        },
+        "directory": {
+          "readyMs": 14.26,
+          "n": 40,
+          "medianMs": 11.18,
+          "p95Ms": 11.66,
+          "maxMs": 14.51
+        },
+        "notify": {
+          "n": 40,
+          "medianMs": 87.2,
+          "p95Ms": 118.87,
+          "maxMs": 131.36
+        }
+      }
+    ]
+  }
+}

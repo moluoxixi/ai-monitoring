@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppConfigService } from '../src/config/app-config.service';
+import type { SessionSourcesService } from '../src/session-sources/session-sources.service';
 import {
   ClaudeCliReplyService,
   claudeProcessInvocation,
@@ -19,7 +20,7 @@ class FakeClaudeProcess extends EventEmitter {
   readonly kill = vi.fn(() => true);
 }
 
-const serviceFor = (configOverrides: Partial<AppConfigService> = {}) => {
+const serviceFor = (configOverrides: Partial<AppConfigService> = {}, sources?: SessionSourcesService) => {
   const child = new FakeClaudeProcess();
   let prompt = '';
   child.stdin.on('data', (chunk) => { prompt += String(chunk); });
@@ -36,17 +37,18 @@ const serviceFor = (configOverrides: Partial<AppConfigService> = {}) => {
     child,
     factory,
     prompt: () => prompt,
-    service: new ClaudeCliReplyService(config, factory),
+    service: new ClaudeCliReplyService(config, factory, sources),
   };
 };
 
 describe('ClaudeCliReplyService', () => {
   it('forks through stream-json, writes the prompt to stdin, and releases the writer on exit', async () => {
     const { child, factory, prompt, service } = serviceFor();
+    const cwd = join(tmpdir(), 'project-new', 'AIRules');
     const pending = service.dispatch({
       sessionId: 'source-session',
       text: 'continue without shell interpolation & echo unsafe',
-      cwd: 'D:\\project-new\\AIRules',
+      cwd,
     });
 
     child.stdout.write(`${JSON.stringify({
@@ -62,7 +64,7 @@ describe('ClaudeCliReplyService', () => {
         '--print', '--verbose', '--output-format', 'stream-json',
         '--resume', 'source-session', '--fork-session', '--permission-mode', 'dontAsk',
       ],
-      expect.objectContaining({ cwd: 'D:\\project-new\\AIRules', windowsHide: true }),
+      expect.objectContaining({ cwd, windowsHide: true }),
     );
     expect(JSON.stringify(vi.mocked(factory).mock.calls[0]?.[1])).not.toContain('echo unsafe');
 
@@ -96,7 +98,7 @@ describe('ClaudeCliReplyService', () => {
       mkdirSync(project);
       writeFileSync(join(project, 'source-session.jsonl'), [
         'not-json',
-        JSON.stringify({ type: 'system', cwd: 'D:\\project-new\\historical' }),
+        JSON.stringify({ type: 'system', cwd: join(root, 'historical') }),
       ].join('\n'), 'utf8');
       const { child, factory, service } = serviceFor({ claudeDesktopTranscriptsPath: root });
       const pending = service.dispatch({ sessionId: 'source-session', text: 'continue' });
@@ -106,8 +108,40 @@ describe('ClaudeCliReplyService', () => {
       expect(factory).toHaveBeenCalledWith(
         'claude',
         expect.any(Array),
-        expect.objectContaining({ cwd: 'D:\\project-new\\historical' }),
+        expect.objectContaining({ cwd: join(root, 'historical') }),
       );
+      child.emit('exit', 0, null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['claude-desktop', true, '**/*.jsonl', 'selected'],
+    ['claude-desktop', false, '**/*.jsonl', 'fallback'],
+    ['claude-desktop', true, '*.jsonl', 'fallback'],
+    ['claude-cli', true, '**/*.jsonl', 'legacy'],
+  ] as const)('resolves %s transcript cwd with Desktop enabled=%s pattern=%s', async (client, enabled, pattern, expected) => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ai-monitor-claude-root-')));
+    try {
+      for (const name of ['legacy', 'selected']) {
+        const project = join(root, name, 'project');
+        mkdirSync(project, { recursive: true });
+        writeFileSync(join(project, 'source-session.jsonl'), JSON.stringify({ cwd: join(root, name) }));
+      }
+      const get = vi.fn(() => ({
+        enabled, rule: { preset: 'claude-desktop', root: join(root, 'selected'), pattern,
+          format: 'jsonl', completion: { field: 'message.stop_reason', equals: 'end_turn' } },
+      }));
+      const { child, factory, service } = serviceFor({
+        claudeDesktopTranscriptsPath: join(root, 'legacy'), projectRoot: join(root, 'fallback'),
+      }, { get } as unknown as SessionSourcesService);
+      const pending = service.dispatch({ client, sessionId: 'source-session', text: 'continue' });
+      child.stdout.write('{"type":"system","subtype":"init","session_id":"fork-session"}\n');
+      await pending;
+      expect(vi.mocked(factory).mock.calls[0]?.[2].cwd).toBe(join(root, expected));
+      if (client === 'claude-desktop') expect(get).toHaveBeenCalledWith('claude-desktop');
+      else expect(get).not.toHaveBeenCalled();
       child.emit('exit', 0, null);
     } finally {
       rmSync(root, { recursive: true, force: true });

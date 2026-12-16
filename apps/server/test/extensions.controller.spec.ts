@@ -39,7 +39,7 @@ const makeController = (current: PlatformScanSnapshot, settings: UserSettingsSer
   const extensions = new ExtensionsService();
   const scanner = { snapshot: vi.fn(() => current), scan: vi.fn(() => current) } as unknown as PlatformScannerService;
   const channels = { status: vi.fn(async () => []) } as unknown as ChannelsService;
-  const database = { countEvents: vi.fn(() => 0) } as unknown as DatabaseService;
+  const database = { countEventsByClient: vi.fn(() => new Map()) } as unknown as DatabaseService;
   return new ExtensionsController(extensions, channels, database, scanner, settings);
 };
 

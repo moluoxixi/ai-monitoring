@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
 import type { ExtensionDefinition, ExtensionRuntimeState } from './extension.types';
 import type { PlatformScanSnapshot } from './platform-scanner.service';
 import type { UserSettingsSnapshot } from '../settings/user-settings.types';
@@ -107,6 +108,16 @@ const EXTENSIONS: ExtensionDefinition[] = [
 
 const normalizeName = (value: string): string => value.trim().toLowerCase().replace(/[\s_]+/g, '-');
 
+export const isCustomClient = (key: string): boolean => normalizeName(key).startsWith('custom-');
+
+const customDefinition = (key: string, name: string, active: boolean): ExtensionDefinition => ({
+  key, product: name, label: name, runtime: 'custom',
+  adapter: {
+    id: 'custom-session', active,
+    capabilities: { completed: true, failed: false, interrupted: false, toolFailed: false, tracing: false },
+  },
+});
+
 const LEGACY_KEY_MIGRATION: Record<string, string> = {
   codex: 'codex-cli',
   'codex-notify': 'codex-cli',
@@ -122,30 +133,82 @@ const LEGACY_KEY_MIGRATION: Record<string, string> = {
 };
 
 @Injectable()
-export class ExtensionsService {
+export class ExtensionsService implements OnModuleDestroy {
   private readonly extensions = new Map(EXTENSIONS.map((extension) => [extension.key, extension]));
+  private readonly customSources = new Set<string>();
+  private readonly notifications = new Set<string>();
+  private readonly sessionClients = new Set<string>();
+  private readonly unsubscribe?: () => void;
+
+  constructor(@Optional() sources?: SessionSourcesService) {
+    if (!sources) return;
+    // SQLite calls resolve() while reading rows. Rebuild only on a configuration
+    // change, keeping lookup independent of the number of registered sources.
+    const refresh = () => {
+      this.customSources.clear();
+      this.notifications.clear();
+      this.sessionClients.clear();
+      for (const [key, extension] of this.extensions) {
+        if (extension.runtime === 'custom') this.extensions.delete(key);
+      }
+      for (const { id, name } of sources.retired()) {
+        if (isCustomClient(id)) this.extensions.set(id, customDefinition(id, name, false));
+      }
+      for (const { id, rule, enabled, notify } of sources.list()) {
+        if (rule.preset !== 'custom') {
+          if (enabled && rule.preset === 'codex') {
+            this.sessionClients.add('codex-cli');
+            this.sessionClients.add('codex-desktop');
+          } else if (enabled) this.sessionClients.add(rule.preset);
+          continue;
+        }
+        if (!isCustomClient(id)) continue;
+        this.extensions.set(id, customDefinition(id, rule.name, enabled));
+        this.customSources.add(id);
+        if (enabled && notify) this.notifications.add(id);
+      }
+    };
+    refresh();
+    this.unsubscribe = sources.subscribe(refresh);
+  }
+
+  onModuleDestroy(): void {
+    this.unsubscribe?.();
+  }
+
+  customNotificationsEnabled(client: string): boolean {
+    return this.notifications.has(client);
+  }
 
   definitions(): ExtensionDefinition[] {
-    return EXTENSIONS.map((extension) => this.copy(extension));
+    return Array.from(this.extensions.values(), (extension) => this.copy(extension));
   }
 
   cards(states: Record<string, ExtensionRuntimeState>): Array<ExtensionDefinition & ExtensionRuntimeState> {
-    return this.definitions().map((extension) => ({
-      ...extension,
-      ...(states[extension.key] || {
-        detected: false,
-        cliAvailable: false,
-        running: false,
-        monitorConfigured: false,
-        detectionSignals: [],
-      }),
-    }));
+    return this.definitions().map((extension) => {
+      const key = extension.key;
+      const state = states[key];
+      const configured = extension.runtime === 'custom' ? extension.adapter.active : this.sessionClients.has(key);
+      const signals = new Set(state?.detectionSignals);
+      if (configured) signals.add('sessions');
+      return {
+        ...extension,
+        detected: state?.detected || this.customSources.has(key),
+        cliAvailable: state?.cliAvailable ?? false,
+        running: state?.running ?? false,
+        monitorConfigured: state?.monitorConfigured || configured,
+        detectionSignals: [...signals],
+      };
+    });
   }
 
   configurableKeys(snapshot?: PlatformScanSnapshot): string[] {
-    const supported = this.definitions().map((extension) => extension.key);
+    const supported = [...this.extensions.keys()];
     if (!snapshot || snapshot.scanStatus === 'unavailable') return supported;
-    return supported.filter((key) => snapshot.platforms[key]?.detected === true);
+    // An explicitly configured source works even when the CLI is absent from
+    // PATH. Keep retired keys selectable so historical messages stay readable.
+    return supported.filter((key) => snapshot.platforms[key]?.detected || this.sessionClients.has(key)
+      || this.extensions.get(key)?.runtime === 'custom');
   }
 
   effectiveVisibleKeys(snapshot: PlatformScanSnapshot | undefined, settings: UserSettingsSnapshot): string[] {

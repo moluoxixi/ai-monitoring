@@ -1,15 +1,20 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Optional, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { watch, type FSWatcher } from 'chokidar';
-import { createReadStream, existsSync, readdirSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readdirSync, statSync, type Stats } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
-import type { NormalizedEvent } from '../database/database.types';
-import { recordValue } from '../utils/event-record';
-import { summarizeTask, truncateTail } from '../utils/event-text';
 import { EventIngestionService } from './event-ingestion.service';
-
-type QoderClient = 'qoder-cli' | 'qoder-desktop' | 'qoder-quest';
+import {
+  completionEvent, normalizedPath, parseQoderDesktopCompletionLine, parseQoderSessionLine,
+  type QoderClient, type QoderDesktopCompletion,
+} from './qoder-session-parser';
+import type { FileHandle } from 'node:fs/promises';
+import { SessionSourcesService } from '../session-sources/session-sources.service';
+import { openSessionFile, verifySessionFile, withinRoot } from '../session-sources/safe-file';
+import { BuiltinSessionSource } from './builtin-session-source';
+import { sessionRecord } from './session-record';
+export { parseQoderDesktopCompletionLine, parseQoderSessionLine, type QoderDesktopCompletion } from './qoder-session-parser';
 
 interface FileState {
   identity: string;
@@ -35,22 +40,6 @@ interface SessionContext {
   client: 'qoder-desktop' | 'qoder-quest';
 }
 
-interface ParsedQoderLine {
-  event?: NormalizedEvent;
-  answerSource: string;
-  sessionId: string;
-  turnId: string;
-  taskSummary: string;
-  cwd: string;
-  client: QoderClient | null;
-}
-
-export interface QoderDesktopCompletion {
-  sessionId: string;
-  completionId: string;
-  client: 'qoder-desktop' | 'qoder-quest';
-}
-
 type SourceRoot = {
   root: string;
   accepts: (path: string) => boolean;
@@ -63,173 +52,18 @@ type PendingCompletion = {
 };
 
 const fileIdentity = (stats: Stats): string => `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
-const normalizedPath = (path: string): string => path.replace(/\\/g, '/').toLowerCase();
 const isQoderTranscript = (path: string): boolean => extname(path).toLowerCase() === '.jsonl';
 const isQoderAgentLog = (path: string): boolean => basename(path).toLowerCase() === 'agent.log';
-const isQuestSession = (sessionId: string): boolean => {
-  const normalized = sessionId.toLowerCase();
-  return normalized.endsWith('.session.execution') || normalized.includes('blank_session_quest');
-};
-
-const contentText = (value: unknown): string => {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n');
-  if (!value || typeof value !== 'object') return '';
-  const item = recordValue(value);
-  const type = String(item.type || '').toLowerCase();
-  if (['thinking', 'tool_use', 'tool_result'].includes(type)) return '';
-  if (type === 'text' && typeof item.text === 'string') return item.text;
-  for (const key of ['content', 'text', 'message']) {
-    const text = contentText(item[key]);
-    if (text) return text;
-  }
-  return '';
-};
-
-const hasContentType = (value: unknown, expected: string): boolean => {
-  if (Array.isArray(value)) return value.some((item) => hasContentType(item, expected));
-  if (!value || typeof value !== 'object') return false;
-  const item = recordValue(value);
-  if (String(item.type || '').toLowerCase() === expected) return true;
-  return hasContentType(item.content, expected);
-};
-
-const inferClient = (
-  path: string,
-  item: Record<string, unknown>,
-  sessionId: string,
-  current: QoderClient | null,
-): QoderClient | null => {
-  if (isQuestSession(sessionId)) return 'qoder-quest';
-  if (String(item.entrypoint || '').toLowerCase() === 'cli') return 'qoder-cli';
-  if (normalizedPath(path).includes('/transcript/')) return 'qoder-desktop';
-  return current;
-};
-
-const timestampKey = (value: unknown): string => {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  return '';
-};
-
-const completionEvent = (
-  client: QoderClient,
-  sessionId: string,
-  completionId: string,
-  taskSummary: string,
-  prefix = 'qoder-session',
-  cwd = '',
-): NormalizedEvent => ({
-  source_event_id: `${prefix}:${sessionId}:${completionId}`,
-  source: 'qoder',
-  client,
-  kind: 'end_turn',
-  status: 'completed',
-  title: 'Qoder task completed',
-  message: taskSummary ? `提问：${taskSummary}` : 'Qoder turn completed',
-  error_code: null,
-  metadata: {
-    session_id: sessionId,
-    turn_id: completionId,
-    ...(taskSummary ? { task_summary: taskSummary } : {}),
-    ...(cwd ? { cwd } : {}),
-  },
-});
-
-export const parseQoderSessionLine = (
-  line: string,
-  path: string,
-  currentSessionId = '',
-  currentTaskSummary = '',
-  currentClient: QoderClient | null = null,
-  currentAnswerSource = '',
-  currentTurnId = '',
-  currentCwd = '',
-): ParsedQoderLine => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return {
-      sessionId: currentSessionId,
-      turnId: currentTurnId,
-      taskSummary: currentTaskSummary,
-      client: currentClient,
-      answerSource: currentAnswerSource,
-      cwd: currentCwd,
-    };
-  }
-  const item = recordValue(raw);
-  const sessionId = String(item.sessionId || item.session_id || currentSessionId || '').trim();
-  const cwd = typeof item.cwd === 'string' && item.cwd.trim() ? item.cwd.trim() : currentCwd;
-  const client = inferClient(path, item, sessionId, currentClient);
-  const message = recordValue(item.message);
-  const role = String(message.role || '').toLowerCase();
-
-  if (item.type === 'user' && role === 'user') {
-    if (hasContentType(message.content, 'tool_result')) {
-      return {
-        sessionId,
-        turnId: currentTurnId,
-        taskSummary: currentTaskSummary,
-        client,
-        answerSource: currentAnswerSource,
-        cwd,
-      };
-    }
-    const taskSummary = summarizeTask(contentText(message.content)) || currentTaskSummary;
-    const turnId = String(item.uuid || timestampKey(item.timestamp) || currentTurnId).trim();
-    return { sessionId, turnId, taskSummary, client, answerSource: '', cwd };
-  }
-
-  if (item.type !== 'assistant' || role !== 'assistant') {
-    return {
-      sessionId,
-      turnId: currentTurnId,
-      taskSummary: currentTaskSummary,
-      client,
-      answerSource: currentAnswerSource,
-      cwd,
-    };
-  }
-  const text = truncateTail(contentText(message.content).trim(), 24_000);
-  const answerSource = text || currentAnswerSource;
-  const stopReason = String(message.stop_reason || '').toLowerCase();
-  const completionId = String(message.id || timestampKey(item.timestamp)).trim();
-  if (client !== 'qoder-cli' || stopReason !== 'end_turn' || !sessionId || !completionId || !answerSource) {
-    return { sessionId, turnId: currentTurnId, taskSummary: currentTaskSummary, client, answerSource, cwd };
-  }
-
-  return {
-    sessionId,
-    turnId: currentTurnId,
-    taskSummary: '',
-    client,
-    answerSource,
-    cwd,
-    event: completionEvent(client, sessionId, completionId, currentTaskSummary, 'qoder-session', cwd),
-  };
-};
-
-export const parseQoderDesktopCompletionLine = (line: string, path: string): QoderDesktopCompletion | null => {
-  const match = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}).*\[ACPProgressStateMachine\] State transition: [^,]+ -> completed, trigger: chat_finish:success:200, sessionId: ([^\s,]+)/.exec(line);
-  if (!match?.[1] || !match[2]) return null;
-  const normalized = normalizedPath(path);
-  const questWindow = normalized.includes('/questwindow/');
-  const desktopWindow = /\/window\d+\//.test(normalized);
-  if (!questWindow && !desktopWindow) return null;
-  const sessionId = match[2].trim();
-  if (!questWindow && isQuestSession(sessionId)) return null;
-  return {
-    sessionId,
-    completionId: match[1].replace(/\D/g, ''),
-    client: questWindow ? 'qoder-quest' : 'qoder-desktop',
-  };
-};
 
 @Injectable()
 export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(QoderSessionWatcherService.name);
+  private readonly source: BuiltinSessionSource;
+  private readonly desktopEnabled: boolean;
+  private readonly cliFiles = new Set<string>();
+  private readonly cliTranscript = (path: string): boolean => this.source.accepts(path);
+  private readonly desktopTranscript = (path: string): boolean => isQoderTranscript(path)
+    && (normalizedPath(path).includes('/transcript/') || this.source.accepts(path));
   private readonly files = new Map<string, FileState>();
   private readonly sessions = new Map<string, SessionContext>();
   private readonly pendingCompletions = new Map<string, PendingCompletion>();
@@ -244,34 +78,78 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
     private readonly config: AppConfigService,
     private readonly channels: ChannelsService,
     private readonly ingestion: EventIngestionService,
-  ) {}
+    @Optional() sources?: SessionSourcesService,
+  ) {
+    this.source = new BuiltinSessionSource('qoder-cli', config.qoderSessionsPath, sources);
+    this.desktopEnabled = sources?.legacyAutoStart !== false || (config.qoderAutoStart && !!process.env.AIMONITOR_QODER_LOGS_PATH?.trim());
+  }
 
   onModuleInit(): void {
-    this.startRoot(this.config.qoderSessionsPath, isQoderTranscript);
-    this.startRoot(this.config.qoderLogsPath, isQoderAgentLog);
-    if (!this.roots.length) return;
-    this.discoveryTimer = setInterval(() => {
-      for (const { root, accepts } of this.roots) {
-        for (const path of this.captureFiles(root, accepts).keys()) {
-          if (!this.files.has(path) && !this.startupFiles.has(path)) this.enqueue(path, true);
+    this.source.bind(() => {
+      this.stop();
+      if (!this.source.enabled && !this.desktopEnabled) return;
+      this.startRoots();
+      this.discoveryTimer = setInterval(() => {
+        this.startRoots();
+        for (const { root, accepts } of this.roots) {
+          for (const path of this.captureFiles(root, accepts).keys()) {
+            if (!this.files.has(path) && !this.startupFiles.has(path)) this.enqueue(path, true);
+          }
         }
-      }
-    }, 2_000);
+      }, 30_000);
+    });
+  }
+
+  private startRoots(): void {
+    const cli = this.source;
+    const desktop = this.config.qoderSessionsPath;
+    if (this.desktopEnabled) {
+      this.startRoot(desktop, this.desktopTranscript);
+      this.startRoot(this.config.qoderLogsPath, isQoderAgentLog);
+    }
+    if (cli.enabled && (!this.desktopEnabled || cli.root !== desktop)) {
+      this.startRoot(cli.root, this.cliTranscript);
+    }
+  }
+
+  private stop(): void {
+    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
+    for (const id of this.pendingCompletions.keys()) this.clearPendingCompletion(id);
+    const closing = Promise.all(this.watchers.splice(0).map((watcher) => watcher.close()));
+    this.queue = this.queue.then(async () => { await closing; });
+    this.roots.length = 0;
+    this.startupFiles.clear();
+    this.files.clear();
+    this.sessions.clear();
+    this.cliFiles.clear();
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
-    for (const pending of this.pendingCompletions.values()) {
-      clearTimeout(pending.retryTimer);
-      clearTimeout(pending.expiryTimer);
-    }
-    this.pendingCompletions.clear();
-    await Promise.all(this.watchers.map((watcher) => watcher.close()));
+    this.source.destroy();
+    this.stop();
     await this.queue;
   }
 
   async syncFile(path: string, createDeliveries = true, readLimit?: number): Promise<void> {
-    const stats = statSync(path);
+    const desktopRoot = isQoderAgentLog(path) ? this.config.qoderLogsPath : this.config.qoderSessionsPath;
+    const cli = this.source.accepts(path);
+    const root = cli ? this.source.root : desktopRoot;
+    if (!cli && (!this.desktopEnabled || !withinRoot(desktopRoot, path)
+      || (!isQoderAgentLog(path) && !this.desktopTranscript(path)))) return;
+    const { generation } = this.source;
+    const file = await openSessionFile(root, path);
+    try {
+      await this.readSession(file, root, path, generation, createDeliveries, readLimit);
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async readSession(
+    file: FileHandle, root: string, path: string, generation: number, createDeliveries: boolean, readLimit?: number,
+  ): Promise<void> {
+    const stats = await file.stat();
+    if (generation !== this.source.generation) return;
     const readableSize = Math.min(stats.size, readLimit ?? stats.size);
     const identity = fileIdentity(stats);
     let state = this.files.get(path);
@@ -279,7 +157,7 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
     if (state && state.identity === identity && state.offset > 0 && state.prefixLength > 0) {
       const prefixEnd = Math.min(readableSize, state.prefixLength);
       const prefix = prefixEnd === state.prefixLength
-        ? (await this.readBytes(path, 0, prefixEnd)).toString('base64')
+        ? (await this.readBytes(file, 0, prefixEnd)).toString('base64')
         : '';
       rewritten = prefix !== state.prefix;
     }
@@ -287,7 +165,7 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
       const anchorEnd = Math.min(readableSize, state.offset);
       const anchorStart = anchorEnd - state.anchorLength;
       const anchor = anchorStart >= 0 && anchorEnd === state.offset
-        ? (await this.readBytes(path, anchorStart, anchorEnd)).toString('base64')
+        ? (await this.readBytes(file, anchorStart, anchorEnd)).toString('base64')
         : '';
       rewritten = anchor !== state.anchor;
     }
@@ -297,7 +175,7 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
         identity,
         offset: 0,
         prefixLength,
-        prefix: prefixLength ? (await this.readBytes(path, 0, prefixLength)).toString('base64') : '',
+        prefix: prefixLength ? (await this.readBytes(file, 0, prefixLength)).toString('base64') : '',
         anchorLength: 0,
         anchor: '',
         sessionId: basename(path, extname(path)),
@@ -307,29 +185,37 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
         cwd: '',
         client: null,
       };
+      if (generation !== this.source.generation) return;
       this.files.set(path, state);
     }
     if (readableSize === state.offset) return;
 
     const start = state.offset;
-    const bytes = await this.readBytes(path, start, readableSize);
+    const bytes = await this.readBytes(file, start, readableSize);
+    await verifySessionFile(root, path, file);
+    if (generation !== this.source.generation) return;
+    if (this.source.accepts(path)) {
+      this.cliFiles.add(path);
+      this.source.report({ files: this.cliFiles.size, lastReadAt: new Date().toISOString(), diagnostic: '' });
+    }
     const lastNewline = bytes.lastIndexOf(0x0a);
     if (lastNewline < 0) return;
     const lines = bytes.subarray(0, lastNewline + 1).toString('utf8').split('\n');
     for (const rawLine of lines) {
       const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
       if (!line) continue;
+      if (generation !== this.source.generation) return;
       if (isQoderAgentLog(path)) await this.handleAgentLogLine(line, path, createDeliveries);
       else this.handleTranscriptLine(line, path, state, createDeliveries);
     }
     state.offset = start + lastNewline + 1;
     if (state.prefixLength === 0 && state.offset > 0) {
       state.prefixLength = Math.min(state.offset, 128);
-      state.prefix = (await this.readBytes(path, 0, state.prefixLength)).toString('base64');
+      state.prefix = (await this.readBytes(file, 0, state.prefixLength)).toString('base64');
     }
     state.anchorLength = Math.min(state.offset, 128);
     state.anchor = state.anchorLength
-      ? (await this.readBytes(path, state.offset - state.anchorLength, state.offset)).toString('base64')
+      ? (await this.readBytes(file, state.offset - state.anchorLength, state.offset)).toString('base64')
       : '';
     if (!isQoderAgentLog(path)) {
       this.deliverPending(state.sessionId);
@@ -337,16 +223,23 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
   }
 
   private startRoot(root: string, accepts: (path: string) => boolean): void {
-    if (!root || !existsSync(root)) return;
+    if (!root || !existsSync(root) || this.roots.some((entry) => entry.root === root && entry.accepts === accepts)) return;
+    const { generation } = this.source;
     this.roots.push({ root, accepts });
-    for (const [path, size] of this.captureFiles(root, accepts)) this.startupFiles.set(path, size);
+    for (const [path, size] of this.captureFiles(root, accepts)) {
+      this.startupFiles.set(path, size);
+      if (this.source.accepts(path)) this.cliFiles.add(path);
+    }
+    if (this.source.enabled) this.source.report({ files: this.cliFiles.size });
     const watcher = watch(root, {
       ignoreInitial: false,
-      ignored: (path, stats) => Boolean(stats?.isFile()) && !accepts(path),
+      followSymlinks: false,
+      depth: accepts === this.cliTranscript && !this.source.recursive ? 0 : undefined,
+      ignored: (path, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile() && !accepts(path))),
       awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
     });
     watcher.on('add', (path) => {
-      if (!accepts(path)) return;
+      if (generation !== this.source.generation || !accepts(path)) return;
       const baseline = this.startupFiles.get(path);
       this.startupFiles.delete(path);
       if (baseline === undefined) {
@@ -357,9 +250,11 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
       this.enqueue(path, true);
     });
     watcher.on('change', (path) => {
-      if (accepts(path)) this.enqueue(path, true);
+      if (generation === this.source.generation && accepts(path)) this.enqueue(path, true);
     });
     watcher.on('unlink', (path) => {
+      if (generation !== this.source.generation) return;
+      if (this.cliFiles.delete(path)) this.source.report({ files: this.cliFiles.size });
       this.startupFiles.delete(path);
       this.files.delete(path);
     });
@@ -370,8 +265,9 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
   }
 
   private handleTranscriptLine(line: string, path: string, state: FileState, createDeliveries: boolean): void {
+    const row = sessionRecord(line);
     const parsed = parseQoderSessionLine(
-      line,
+      row,
       path,
       state.sessionId,
       state.taskSummary,
@@ -386,7 +282,8 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
     state.answerSource = parsed.answerSource;
     state.cwd = parsed.cwd;
     state.client = parsed.client;
-    if (parsed.client === 'qoder-desktop' || parsed.client === 'qoder-quest') {
+    if (this.desktopEnabled && withinRoot(this.config.qoderSessionsPath, path)
+      && (parsed.client === 'qoder-desktop' || parsed.client === 'qoder-quest')) {
       this.sessions.set(parsed.sessionId, {
         path,
         turnId: parsed.turnId,
@@ -396,9 +293,10 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
         client: parsed.client,
       });
     }
-    if (!parsed.event) return;
-    const channels = createDeliveries ? this.channels.deliveryChannels() : [];
+    if (!createDeliveries || !parsed.event || !this.source.accepts(path) || !this.source.matches(row)) return;
+    const channels = this.source.notify ? this.channels.deliveryChannels() : [];
     this.ingestion.ingest(parsed.event, channels, parsed.answerSource);
+    this.source.report({ lastMatchAt: new Date().toISOString() });
   }
 
   private async handleAgentLogLine(line: string, path: string, createDeliveries: boolean): Promise<void> {
@@ -496,7 +394,13 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
   }
 
   private enqueue(path: string, createDeliveries: boolean, readLimit?: number): void {
-    this.queue = this.queue.then(() => this.syncFile(path, createDeliveries, readLimit)).catch((error: unknown) => {
+    const { generation } = this.source;
+    this.queue = this.queue.then(() => {
+      if (generation === this.source.generation) return this.syncFile(path, createDeliveries, readLimit);
+    }).catch((error: unknown) => {
+      if (generation === this.source.generation && this.source.accepts(path)) {
+        this.source.report({ diagnostic: '会话文件读取失败' });
+      }
       this.logger.warn(`Unable to read Qoder update: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
@@ -506,7 +410,7 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
     const visit = (directory: string): void => {
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
         const path = join(directory, entry.name);
-        if (entry.isDirectory()) visit(path);
+        if (entry.isDirectory() && (accepts !== this.cliTranscript || this.source.recursive)) visit(path);
         else if (entry.isFile() && accepts(path)) files.set(path, statSync(path).size);
       }
     };
@@ -518,10 +422,10 @@ export class QoderSessionWatcherService implements OnModuleInit, OnModuleDestroy
     return files;
   }
 
-  private async readBytes(path: string, start: number, end: number): Promise<Buffer> {
+  private async readBytes(file: FileHandle, start: number, end: number): Promise<Buffer> {
     if (end <= start) return Buffer.alloc(0);
     const chunks: Buffer[] = [];
-    const stream = createReadStream(path, { start, end: end - 1 });
+    const stream = file.createReadStream({ start, end: end - 1, autoClose: false });
     for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     return Buffer.concat(chunks);
   }

@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>会话文件规则 · AI Monitor</title>
+<style>
+:root {
+  color-scheme: light;
+  --page:#f5f6fa; --surface:#fff; --soft:#f8f9fc; --ink:#181d30; --label:#3d455b; --muted:#626d85;
+  --line:#e1e5ed; --edge:#d2d8e4; --accent:#5346da; --tint:#f0efff; --tint-ink:#474291;
+  --success:#087957; --mint:#def6ec; --positive:#eefbf6; --warn:#95510b; --sand:#fff4de;
+  --shadow:0 2px 4px #24315b04,0 5px 15px #24315b03;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --page:#10121a; --surface:#1a1e2b; --soft:#222736; --ink:#f0f2fd; --label:#d0d5e5; --muted:#a1acc4;
+  --line:#303748; --edge:#434b62; --accent:#b4acff; --tint:#302d55; --tint-ink:#d3ceff;
+  --success:#67ddba; --mint:#17433b; --positive:#17312e; --warn:#ffd08b; --sand:#403021;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+h1,h2,p,pre{margin:0}
+main,header>div{width:min(1180px,94%);margin:auto}
+header{background:var(--surface);border-bottom:1px solid var(--line)}
+.row,.group,.tabs,h2,.brand,.privacy,.status,.toggle,summary,.line,.line strong{display:flex;align-items:center;gap:9px}
+.row{justify-content:space-between}
+header>div{height:60px}
+.brand{font-size:17px;font-weight:700;letter-spacing:-.5px}
+.logo{display:grid;place-items:center;border-radius:9px;width:32px;height:32px;background:linear-gradient(140deg,#8275ff,#4537da);color:white;box-shadow:0 2px 5px #4338ca23}
+svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+svg.symbols{position:absolute;width:0;height:0}
+.logo svg{width:23px;height:23px;stroke-width:2}
+.crumb{font-size:14px;letter-spacing:0;font-weight:500;color:var(--muted);margin-left:5px}
+.crumb svg{color:var(--edge)}
+.privacy{color:var(--muted);font-size:13px;gap:6px;border-right:1px solid var(--line);padding-right:17px;margin-right:4px}
+.privacy svg{color:var(--success)}
+.title{margin:26px 0 14px}
+h1{font-size:28px;line-height:1.4;letter-spacing:-.6px;margin-bottom:5px}
+.subtle,.hint,footer{color:var(--muted)}
+button,input,select,textarea{font:inherit;color:inherit}
+button,.open{cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 15px;min-height:38px;
+  border:1px solid var(--edge);background:var(--surface);border-radius:8px;font-weight:550;box-shadow:0 1px 2px #1f2c4908;transition:background .15s,border-color .15s}
+button:not(:disabled):hover,.open:hover{background:var(--soft);border-color:var(--accent)}
+button:disabled{cursor:default}
+.primary{background:#574ae6;color:white;border-color:#5245db;box-shadow:0 2px 4px #4636b625}
+.primary:not(:disabled):hover{background:#493bd0}
+.primary:disabled{opacity:.54}
+button.icon{min-height:34px;width:34px;padding:0;background:none;border-color:transparent;box-shadow:none;color:var(--muted)}
+.icon svg{width:19px;height:19px}
+#jump{box-shadow:none;padding:0 6px;color:var(--accent);border:0;background:transparent;font-size:13px}
+#jump:hover{text-decoration:underline}
+.tabs{gap:22px;overflow-x:auto;border-bottom:1px solid var(--edge);margin-bottom:20px}
+.tabs button{height:46px;background:none;border:none;border-bottom:2px solid transparent;box-shadow:none;padding:0 6px;color:var(--muted);border-radius:0}
+.tabs svg{width:18px;height:18px}
+.tabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);font-weight:650}
+.tabs button:hover{color:var(--ink)}
+.tabs [data-key=claude-desktop] svg{color:#d7714c;stroke-width:2.6}
+.tabs [data-key=qoder-cli] svg{color:var(--success)}
+.tabs [data-key=json]{margin-left:12px;position:relative}
+.tabs [data-key=json]::before{content:"";position:absolute;left:-17px;height:17px;width:1px;background:var(--edge)}
+.picker{display:none}
+.grid{display:grid;grid-template-columns:minmax(0, .85fr) minmax(0, 1.15fr);gap:20px;align-items:start}
+.column{display:grid;gap:16px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:20px 22px;min-width:0}
+h2{font-size:17px;letter-spacing:-.3px;line-height:1.4}
+.tile{display:grid;place-items:center;width:31px;height:31px;border-radius:8px;background:var(--tint);color:var(--accent)}
+.tile svg{width:18px;height:18px}
+label{display:block;color:var(--label);font-size:13px;font-weight:550;margin:14px 0 6px}
+input,select{border:1px solid var(--edge);border-radius:8px;width:100%;min-width:0;background:var(--surface);height:40px;padding:0 11px}
+input{font:14px var(--mono)}
+input::placeholder{color:var(--muted)}
+input:hover,select:enabled:hover:not(:focus){border-color:var(--muted)}
+select{display:block;appearance:none;padding-right:36px;cursor:pointer;white-space:nowrap;text-overflow:ellipsis}
+select option{background:var(--surface);color:var(--ink);font-weight:400}
+select option:checked{background:var(--tint);color:var(--tint-ink)}
+select:disabled{cursor:default;background:var(--soft);color:var(--muted);opacity:1}
+:focus-visible,.open:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+input:focus,select:focus{border-color:var(--accent);outline:3px solid var(--tint);outline-offset:0}
+.tabs button:focus-visible,.line:focus-visible{outline-offset:-3px}
+.half,.condition{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.half>*,.condition>*{min-width:0}
+.selectBox{position:relative;min-width:0}
+.selectBox svg{position:absolute;top:50%;right:11px;transform:translateY(-50%);color:var(--muted);width:16px;height:16px;pointer-events:none}
+.selectBox .caret{transform:translateY(-50%) rotate(90deg);stroke-width:1.7}
+.selectBox select:is(:hover,:focus)+.caret{color:var(--accent)}
+.selectBox select:disabled+.caret,.selectBox select:enabled~.lock{display:none}
+@media(forced-colors:active){
+  select{appearance:auto;padding-right:11px}
+  .selectBox select~svg{display:none}
+}
+.condition{grid-template-columns:1fr 20px 1fr;gap:8px}
+.eq{align-self:end;text-align:center;font:600 20px/40px var(--mono);color:var(--muted)}
+.note,.hint,.error{font-size:13px;line-height:1.65}
+.hint{margin-top:10px}
+.note{display:flex;gap:9px;padding:12px 13px;margin-top:16px;border-radius:9px;color:var(--tint-ink);background:var(--tint)}
+.note svg{color:var(--accent);margin-top:2px}
+summary{cursor:pointer;color:var(--accent);list-style:none;font-weight:550}
+summary::-webkit-details-marker{display:none}
+summary .caret{margin-left:auto;transition:transform .15s}
+details[open] summary .caret{transform:rotate(90deg)}
+#extra{margin-top:14px}
+#export{padding:0}
+#export summary{padding:17px 22px;color:var(--label);border-radius:14px}
+#export summary:hover,#export summary>svg:first-child{color:var(--accent)}
+#json{font:13px/1.65 var(--mono);padding:14px;background:var(--soft);border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 18px 18px}
+.open{position:relative;padding:0 11px;min-height:33px;font-size:13px;margin:0}
+.open input{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+.file{margin:14px 0 12px;display:flex;align-items:center;gap:12px}
+.file label{margin:0;flex:none}
+#filename{height:36px;font-size:13px}
+.editor{overflow:hidden;border-radius:10px;background:#181e30;color:#d6def5}
+.toolbar{padding:8px 15px;background:#242c42;font:12px/1.6 var(--mono);color:#b7c4e3}
+#language{color:#cfcbff;letter-spacing:.5px;font-weight:600}
+#count{font-family:system-ui,sans-serif}
+.codearea{position:relative;height:202px;overflow:hidden;direction:ltr}
+#sample,#paint{position:absolute;inset:0 0 auto;width:100%;border:0;margin:0;
+  white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;tab-size:2;font:13px/22px var(--mono);font-variant-ligatures:none}
+#sample{height:100%;padding:12px 14px 12px 46px;display:block;resize:none;background:transparent;caret-color:white;overflow:auto;scrollbar-width:thin;color:#e4ecff}
+#sample:focus{outline:2px solid #9e96ff;outline-offset:-2px}
+#paint{padding:12px 0;pointer-events:none;user-select:none;display:none}
+#paint.ready{display:block}
+#paint.ready+#sample:not(:focus){color:transparent}
+.codearea:focus-within #paint{color:transparent}
+.codearea:focus-within #paint span{color:inherit}
+.code-line{position:relative;min-height:22px;padding:0 14px 0 46px}
+.code-line::before{content:attr(data-line);position:absolute;top:0;left:0;width:31px;color:#8998b9;text-align:right;font-size:12px}
+.code-line.matched{background:#22413f;box-shadow:inset 3px 0 #42d6a4}
+.code-line.matched::before{color:#58e7b6}
+.key{color:#a4c4ff}.string{color:#b1eed3}.literal{color:#ffc499}
+#paint:not(.ready)+#sample{padding-left:14px;word-break:break-all}
+@media(forced-colors:active){#paint.ready{display:none}#paint.ready+#sample:not(:focus){color:CanvasText}}
+.status{background:var(--mint);color:var(--success);border-radius:20px;padding:3px 10px;font-size:12px;font-weight:600;white-space:nowrap;gap:6px}
+.status::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.error,.warn{background:var(--sand);color:var(--warn)}
+.error{padding:11px 13px;border-radius:8px;margin-top:12px;overflow-wrap:anywhere}
+#matches{scroll-margin:18px}
+.toggle{margin:0;font-size:13px;cursor:pointer;color:var(--muted);font-weight:500;gap:6px}
+.toggle input{width:15px;height:15px;margin:0;accent-color:var(--accent);cursor:pointer}
+#results{margin:13px -6px -5px;max-height:265px;overflow:auto}
+.line{padding:10px 10px;gap:15px;min-height:41px;font-size:13px;color:var(--label)}
+.line+.line{border-top:1px solid var(--line)}
+.line .number{font:12px var(--mono);color:var(--muted);min-width:21px;flex:none;text-align:center}
+.line div{overflow-wrap:anywhere}
+.line strong{font-size:13px;white-space:nowrap;font-weight:550;gap:6px;color:var(--muted)}
+.line strong svg{width:15px;height:15px}
+.line.hit{color:var(--success);background:var(--positive);border-radius:8px;border-color:transparent}
+.hit .number,.hit strong{color:inherit}
+.line.other strong{color:var(--warn)}
+footer{font-size:12px;margin:20px 0 28px;text-align:center}
+@media(min-width:921px){
+  #jump.valid{display:none}
+  .preview{position:sticky;top:14px}
+}
+@media(max-width:1040px){
+  .card{padding:18px}.grid{gap:15px}.tabs{gap:15px}
+  .condition{gap:4px}.half{gap:10px}input,select{font-size:13px}
+}
+@media(max-width:920px){
+  main,header>div{width:min(720px,92%)}
+  .grid{grid-template-columns:minmax(0,1fr)}.column{gap:14px}
+  .title{margin-top:21px}h1{font-size:25px}
+  .tabs{gap:12px;margin-bottom:16px}
+  .tabs [data-key=json]{margin-left:0}.tabs [data-key=json]::before{display:none}
+  .actions{background:var(--surface);border-top:1px solid var(--line);position:fixed;bottom:0;left:0;right:0;z-index:2;
+    padding:11px max(4%,calc(50% - 360px)) calc(11px + env(safe-area-inset-bottom));box-shadow:0 -5px 18px #1b284808}
+  #jump{margin-right:auto;padding:0 2px}
+  body{padding-bottom:calc(62px + env(safe-area-inset-bottom))}
+  html{scroll-padding-bottom:calc(78px + env(safe-area-inset-bottom))}
+}
+@media(max-width:720px){
+  .tabs{display:none}
+  .picker{display:flex;align-items:center;gap:12px;margin:16px 0}
+  .picker>label{margin:0;flex:none}
+  .picker .selectBox{flex:1}
+  .picker select{padding-left:38px;font-weight:600;font-size:14px}
+  .picker svg:first-child{left:12px;right:auto;color:var(--accent)}
+}
+@media(max-width:570px){
+  header>div{height:54px}.brand{font-size:16px}.logo{width:28px;height:28px}.crumb{display:none}
+  .privacy{font-size:12px;margin:0;padding-right:10px}
+  .title{margin:18px 0 8px}h1{font-size:23px}
+  .subtle,.hint,.note{font-size:12px}
+  .card{padding:16px;border-radius:12px}h2{font-size:16px}
+  .tile{height:28px;width:28px}#export summary{padding:15px 16px}
+  .half{grid-template-columns:1fr;gap:0}
+  label{margin-top:11px}
+  .condition{grid-template-columns:1fr;gap:0}.eq{display:none}
+  .file{display:block;margin-top:12px}.file label{margin-bottom:5px}
+  .open{padding:0 9px;font-size:12px}
+  #sample,#paint{font-size:12px;line-height:20px}
+  #sample,.code-line{padding-left:33px;padding-right:10px}.code-line{min-height:20px}
+  .code-line::before{width:23px;font-size:11px}.codearea{height:260px}
+  .line{padding:10px 5px;gap:9px;align-items:flex-start}.line .number{line-height:21px}
+  .actions{gap:7px}.actions button{font-size:13px;min-height:40px;padding:0 11px}
+  .actions #reset{padding:0 9px}
+  #matches .group{gap:6px}.toggle{font-size:12px}.status{padding:3px 8px}
+}
+@media(max-width:370px){
+  .actions #reset svg,#matches .tile,.privacy svg{display:none}
+  .actions button{padding:0 8px}
+}
+</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v7q0 6 8 10 8-4 8-10V5zM8 12l3 3 5-6"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13a9 9 0 0 1-10-10 9 9 0 1 0 10 10z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m7 1-1.5 1.5M22 12h-2m-1 7-1.5-1.5M12 22v-2m-7-1 1.5-1.5M2 12h2m1-7 1.5 1.5"/></symbol>
+  <symbol id="i-reset" viewBox="0 0 24 24"><path d="M3 5v5h5M4 10a8.5 8.5 0 1 1 2 8"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M4 15v5h16v-5"/></symbol>
+  <symbol id="i-codex" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+  <symbol id="i-claude-desktop" viewBox="0 0 24 24"><path d="M12 2v20M7 3.34l10 17.32M3.34 7l17.32 10M2 12h20M3.34 17 20.66 7M7 20.66 17 3.34"/></symbol>
+  <symbol id="i-qoder-cli" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4-18 9 5"/></symbol>
+  <symbol id="i-json" viewBox="0 0 24 24"><path d="M9 3q-4 0-4 3v3q0 3-3 3 3 0 3 3v3q0 3 4 3M15 3q4 0 4 3v3q0 3 3 3-3 0-3 3v3q0 3-4 3"/></symbol>
+  <symbol id="i-jsonl" viewBox="0 0 24 24"><path d="M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 7V6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2zM2 10h20"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="i-skip" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></symbol>
+</svg>
+<header><div class="row">
+  <div class="brand"><span class="logo"><svg aria-hidden="true"><use href="#i-pulse"/></svg></span>AI Monitor
+    <span class="group crumb"><svg aria-hidden="true"><use href="#i-right"/></svg>来源设置</span>
+  </div>
+  <div class="group">
+    <span class="privacy"><svg aria-hidden="true"><use href="#i-shield"/></svg>仅在本地处理</span>
+    <button class="icon" id="theme" title="切换到深色模式" aria-label="切换到深色模式"><svg aria-hidden="true"><use href="#i-moon"/></svg></button>
+  </div>
+</div></header>
+<main>
+<div class="row title">
+  <div><h1>会话文件规则</h1><p class="subtle">选择 Agent 模板，设置会话路径和完成条件，用样本验证规则。</p></div>
+  <div class="group actions">
+    <button id="jump" aria-controls="matches"></button>
+    <button id="reset"><svg aria-hidden="true"><use href="#i-reset"/></svg>还原示例</button>
+    <button class="primary" id="save" disabled><svg aria-hidden="true"><use href="#i-download"/></svg>导出规则</button>
+  </div>
+</div>
+<nav class="tabs" aria-label="来源模板" id="templates"></nav>
+<div class="picker">
+  <label for="choose">来源模板</label>
+  <div class="selectBox"><svg aria-hidden="true"><use id="selectedIcon" href="#i-codex"/></svg><select id="choose"></select><svg class="caret" aria-hidden="true"><use href="#i-right"/></svg></div>
+</div>
+<div class="grid">
+<div class="column" id="fields">
+  <section class="card">
+    <h2><span class="tile"><svg aria-hidden="true"><use href="#i-folder"/></svg></span>会话来源</h2>
+    <div id="nameBox" hidden><label for="name">来源名称</label><input id="name" maxlength="60"></div>
+    <label for="root">会话目录</label><input id="root" spellcheck="false" autocomplete="off">
+    <div class="half">
+      <div><label for="pattern">文件匹配</label><input id="pattern" spellcheck="false"></div>
+      <div><label for="format">文件格式</label>
+        <div class="selectBox">
+          <select id="format"><option value="jsonl">JSONL · 逐行追加</option><option value="json">JSON · 整体更新</option></select>
+          <svg class="caret" aria-hidden="true"><use href="#i-right"/></svg>
+          <svg class="lock" aria-hidden="true"><use href="#i-lock"/></svg>
+        </div>
+      </div>
+    </div>
+    <div id="recordsBox" hidden><label for="records">记录数组路径（单个对象留空）</label><input id="records" placeholder="例如 turns 或顶层数组 $"></div>
+    <p class="hint">试配只校验样本的相对路径，不扫描本地目录。</p>
+  </section>
+  <section class="card">
+    <h2><span class="tile"><svg aria-hidden="true"><use href="#i-filter"/></svg></span>完成条件</h2>
+    <div class="condition">
+      <div><label for="field">字段路径</label><input id="field" list="rowKeys" spellcheck="false"></div>
+      <div class="eq">=</div>
+      <div><label for="value">完成值</label><input id="value" spellcheck="false"></div>
+    </div>
+    <div id="custom" hidden>
+      <label for="kind">值类型</label>
+      <div class="selectBox">
+        <select id="kind"><option value="string">文本</option><option value="boolean">布尔值 · true / false</option><option value="number">数字</option></select>
+        <svg class="caret" aria-hidden="true"><use href="#i-right"/></svg>
+      </div>
+      <details id="extra"><summary>附加条件（同时满足）<svg class="caret" aria-hidden="true"><use href="#i-right"/></svg></summary>
+        <div class="condition">
+          <div><label for="guard">字段路径</label><input id="guard" list="rowKeys" placeholder="例如 role"></div>
+          <div class="eq">=</div>
+          <div><label for="expected">文本值</label><input id="expected" placeholder="例如 assistant"></div>
+        </div>
+      </details>
+    </div>
+    <p class="note"><svg aria-hidden="true"><use href="#i-info"/></svg><span id="protection"></span></p>
+  </section>
+  <section class="card" id="mapping" hidden>
+    <h2><span class="tile"><svg aria-hidden="true"><use href="#i-jsonl"/></svg></span>字段映射</h2>
+    <div class="half">
+      <div><label for="session">会话 ID</label><input id="session" list="mappedKeys"></div>
+      <div><label for="turn">回合或消息 ID</label><input id="turn" list="mappedKeys"></div>
+    </div>
+    <label for="answer">回答字段（可选）</label><input id="answer" list="mappedKeys">
+    <p class="hint">用点号选择嵌套字段。@root 从 JSON 根对象取值，@first 从 JSONL 第一条记录取值。</p>
+  </section>
+  <details class="card" id="export"><summary><svg aria-hidden="true"><use href="#i-json"/></svg>查看规则 JSON<svg class="caret" aria-hidden="true"><use href="#i-right"/></svg></summary><pre id="json"></pre></details>
+</div>
+<div class="column preview">
+  <section class="card">
+    <div class="row">
+      <h2><span class="tile"><svg aria-hidden="true"><use href="#i-code"/></svg></span>试配样本</h2>
+      <label class="open"><svg aria-hidden="true"><use href="#i-upload"/></svg>选择本地文件<input type="file" accept=".json,.jsonl" id="upload"></label>
+    </div>
+    <div class="file"><label for="filename">样本相对路径</label><input id="filename" spellcheck="false"></div>
+    <div class="editor">
+      <div class="row toolbar"><span id="language"></span><span id="count"></span></div>
+      <div class="codearea">
+        <div aria-hidden="true" id="paint"></div>
+        <textarea id="sample" aria-label="样本内容" aria-describedby="sampleHint" maxlength="1048576" spellcheck="false" autocapitalize="off"></textarea>
+      </div>
+    </div>
+    <p class="hint" id="sampleHint">可直接编辑，或选择 1 MiB 以内的脱敏样本。导出仅包含规则。</p>
+  </section>
+  <section class="card" id="matches" tabindex="-1" aria-labelledby="resultTitle">
+    <div class="row">
+      <div class="group">
+        <h2 id="resultTitle"><span class="tile"><svg aria-hidden="true"><use href="#i-check"/></svg></span>匹配结果</h2>
+        <span class="status" id="summary" role="status"></span>
+      </div>
+      <label class="toggle"><input type="checkbox" id="onlyHits">仅看完成</label>
+    </div>
+    <div id="error" class="error" role="alert" hidden></div>
+    <div id="results"></div>
+  </section>
+</div>
+</div>
+<footer>离线试配原型 · 不保存会话，不修改 Agent 配置，不触发通知。导出的规则需在支持该功能的版本中启用。</footer>
+<datalist id="rowKeys"></datalist><datalist id="mappedKeys"></datalist>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const lines = (...items) => items.map(item => JSON.stringify(item).replaceAll(',"',', "')).join('\n');
+const assistant = (id,role,text,reason='end_turn') => ({
+  type:'assistant',sessionId:'s1',message:{id,role,stop_reason:reason,content:[{type:'text',text}]}
+});
+const presets = {
+  codex:{
+    name:'Codex',root:'~/.codex/sessions',file:'rollout-example.jsonl',field:'payload.type',value:'task_complete',
+    note:'Codex 先校验主线程和回合状态，再匹配完成字段。中断、报错和子代理记录不计入完成。',
+    sample:lines(
+      {type:'session_meta',payload:{id:'thread-01',source:'cli'}},
+      {type:'event_msg',payload:{type:'task_started',turn_id:'t1'}},
+      {type:'event_msg',payload:{type:'agent_message',message:'正在检查'}},
+      {type:'event_msg',payload:{type:'task_complete',turn_id:'t1',last_agent_message:'检查完成'}}
+    )
+  },
+  'claude-desktop':{
+    name:'Claude Desktop',root:'~/.claude/projects',file:'desktop.jsonl',field:'message.stop_reason',value:'end_turn',
+    note:'内置模板要求主链 Desktop 标记、assistant 身份、稳定消息 ID 和可见回答。这里的等值条件只筛选已经确认的成功记录。',
+    sample:lines(
+      {type:'user',sessionId:'s1',entrypoint:'claude-desktop-3p',message:{role:'user',content:'运行检查'}},
+      {...assistant('a1','assistant','旁支结果'),isSidechain:true},
+      assistant('a2','assistant','检查完成')
+    )
+  },
+  'qoder-cli':{
+    name:'Qoder CLI',root:'~/.qoder/projects',file:'cli.jsonl',field:'message.stop_reason',value:'end_turn',
+    note:'内置模板限定 CLI 主会话及可见回答。Desktop 和 Quest 要结合 agent.log 确认完成，不能单靠这条规则。',
+    sample:lines(
+      {type:'user',sessionId:'s1',entrypoint:'cli',message:{role:'user',content:'运行检查'}},
+      assistant('a1','assistant','正在调用工具','tool_use'),
+      assistant('a2','assistant','检查完成')
+    )
+  },
+  json:{
+    name:'自定义 JSON',root:'~/my-agent/sessions',file:'session.json',field:'status',value:'done',
+    session:'@root.sessionId',turn:'id',answer:'result.text',records:'turns',
+    note:'每次完整读取一个快照。相同会话和回合只匹配一次。只有单条对象时，清空记录数组路径。',
+    sample:JSON.stringify({sessionId:'s1',turns:[{id:'t1',status:'running'},{id:'t2',status:'done',result:{text:'检查完成'}}]},null,2)
+  },
+  jsonl:{
+    name:'自定义 JSONL',root:'~/my-agent/sessions',file:'events.jsonl',field:'task.finished',value:'true',
+    kind:'boolean',session:'@first.sessionId',turn:'task.id',answer:'answer',
+    note:'按行匹配，判断值的类型必须一致。样本最后一行可不带换行，实际监听仅提交换行结束的完整记录。',
+    sample:lines(
+      {sessionId:'s1'},
+      {task:{id:'t1',finished:false}},
+      {task:{id:'t1',finished:true},answer:'检查完成'},
+      {task:{id:'t1',finished:true},answer:'检查完成'}
+    )
+  }
+};
+const fail = message => { throw new Error(message); };
+const textId = value => typeof value === 'string' ? value.trim() : Number.isSafeInteger(value) ? String(value) : '';
+const isRecord = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+function getter(path,format,allowBase=false) {
+  const parts = path.split('.');
+  const base = allowBase && ['@first','@root'].includes(parts[0]) ? parts.shift() : '';
+  if (base && base !== (format==='json'?'@root':'@first')) fail('字段前缀与所选格式不符');
+  if (!parts.length || parts.length>12 || parts.some(key=>!/^[A-Za-z0-9_-]{1,64}$/.test(key)
+    || ['__proto__','prototype','constructor'].includes(key))) fail('字段路径无效，请使用点号分隔字段名');
+  return (row,root) => {
+    let node = base ? root : row;
+    for (const part of parts) {
+      if (!(isRecord(node) || Array.isArray(node)) || !Object.hasOwn(node,part)) return undefined;
+      node = node[part];
+    }
+    return node;
+  };
+}
+function validatePath(root,pattern,format) {
+  const normalized = root.replaceAll('\\','/');
+  if (!/^(?:~|[a-zA-Z]:)?\/.+/.test(normalized) || normalized.includes('//')
+    || /[\x00-\x1f*?]/.test(normalized) || normalized.split('/').some(x=>x==='.'||x==='..')) {
+    fail('请使用具体的绝对目录或 ~/ 子目录，不要在目录中填写通配符');
+  }
+  if (!/^(?:\*\*\/)?[A-Za-z0-9_.-]*\*?\.jsonl?$/.test(pattern)
+    || pattern.includes('..') || !pattern.endsWith('.'+format)) fail('文件匹配须与格式一致，例如 **/*.jsonl 或 **/session*.json');
+}
+function makeRule(key, read) {
+  const custom = key==='json' || key==='jsonl';
+  const format = read('format');
+  const root = read('root'), pattern = read('pattern');
+  validatePath(root,pattern,format);
+  const name = custom ? read('name') : presets[key].name;
+  if (!name) fail('请填写来源名称');
+  const field = read('field');
+  getter(field,format);
+  const raw = read('value');
+  if (!raw) fail('请填写完成值');
+  let equals = raw;
+  if (custom && read('kind')!=='string') {
+    try { equals = JSON.parse(raw); } catch { fail('完成值与类型不符'); }
+    if (typeof equals!==read('kind') || (typeof equals==='number' && !Number.isFinite(equals))) fail('完成值与类型不符');
+  }
+  const rule = {version:1,preset:custom?'custom':key,name,root,pattern,format,completion:{field,equals}};
+  if (!custom) return rule;
+  const records = read('records');
+  if (format==='json' && records) {
+    if (records!=='$') getter(records,format);
+    rule.records = records;
+  }
+  const guard = read('guard'), expected = read('expected');
+  if (guard || expected) {
+    if (!guard || !expected) fail('附加条件需要同时填写字段和值');
+    getter(guard,format);
+    rule.where = [{field:guard,equals:expected}];
+  }
+  rule.fields = {sessionId:read('session'),turnId:read('turn')};
+  if (read('answer')) rule.fields.answer = read('answer');
+  for (const path of Object.values(rule.fields)) getter(path,format,true);
+  return rule;
+}
+function parseSample(rule,src) {
+  if (new TextEncoder().encode(src).length > 1048576) fail('试配样本不能超过 1 MiB');
+  if (!src.trim()) fail('请输入试配样本');
+  let rows, base, lineNumbers;
+  if (rule.format==='jsonl') {
+    rows = [];
+    lineNumbers = [];
+    for (const [i,line] of src.split(/\r?\n/).entries()) {
+      if (!line.trim()) continue;
+      try { rows.push(JSON.parse(line)); } catch { fail('第 '+(i+1)+' 行不是完整的 JSON'); }
+      lineNumbers.push(i+1);
+      if (rows.length>1000) fail('试配最多支持 1,000 条记录');
+    }
+    base = rows[0];
+  } else {
+    try { base = JSON.parse(src); } catch { fail('请检查 JSON 格式和括号是否完整'); }
+    rows = !rule.records ? [base] : rule.records==='$' ? base : getter(rule.records,rule.format)(base);
+  }
+  if (!Array.isArray(rows)||rows.some(row=>!isRecord(row))) fail('样本需要对象记录。数组请填写正确的记录数组路径');
+  if (rows.length>1000) fail('试配最多支持 1,000 条记录');
+  return {rows,base,lineNumbers};
+}
+// Only a conservative subset of the built-in protocols is simulated here.
+function builtin(preset,row,context) {
+  if (preset==='codex') {
+    const p = isRecord(row.payload) ? row.payload : {};
+    if (row.type==='session_meta' && !context.id) {
+      context.id = textId(p.id)||textId(p.session_id);
+      const source = p.source ?? row.source;
+      context.blocked = !!p.forked_from_id || !!source?.subagent ||
+        [source,source?.kind,source?.type,p.thread_source,row.thread_source,source?.thread_source]
+          .some(s=>String(s).toLowerCase()==='subagent');
+      return {skip:context.blocked?'子代理或分叉，跳过试配':'已识别主线程'};
+    }
+    if (context.blocked || !context.id) return {skip:'缺少可确认的主线程'};
+    if (row.type!=='event_msg') return {skip:'不是事件记录'};
+    if (p.type==='task_started') return {skip:'回合已开始'};
+    if (p.type==='agent_message') return {skip:'中间消息，等待回合结束'};
+    if (!['task_complete','turn_complete','turn_aborted'].includes(p.type)) return {skip:'尚未到达终态'};
+    if (!textId(p.turn_id)) return {skip:'缺少回合 ID'};
+    if (p.type==='turn_aborted') return {other:'中断，不计成功'};
+    if (p.error!=null) return {other:'包含错误，不计成功'};
+    return {session:context.id,turn:textId(p.turn_id),answer:p.last_agent_message};
+  }
+  const claude = preset==='claude-desktop';
+  if (row.isSidechain===true) return {skip:'旁支记录'};
+  const id = textId(row.sessionId)||textId(row.session_id);
+  if (id && context.id && id!==context.id) return {skip:'样本包含其他会话'};
+  if (id) context.id = id;
+  if (!claude && /(\.session\.execution$|blank_session_quest)/i.test(context.id)) return {skip:'Quest 需要日志确认'};
+  if (row.entrypoint===(claude?'claude-desktop-3p':'cli')) context.verified = true;
+  if (!context.verified) return {skip:'缺少对应客户端标记'};
+  const m = isRecord(row.message) ? row.message : {};
+  if (row.type!=='assistant'||m.role!=='assistant') return {skip:'等待助手回答'};
+  if (m.stop_reason!=='end_turn') return {skip:'助手尚未结束回合'};
+  const answer = Array.isArray(m.content) ? m.content.filter(x=>x?.type==='text'&&typeof x.text==='string').map(x=>x.text).join(' ') : m.content;
+  if (typeof answer!=='string'||!answer.trim()) return {skip:'本条记录无可见回答'};
+  return {session:context.id,turn:textId(m.id)||textId(claude?row.uuid:row.timestamp),answer};
+}
+function suggestPaths({rows,base},format) {
+  const keys = new Set();
+  function walk(value,prefix,depth) {
+    if (!value || !isRecord(value) || depth===6 || keys.size>=80) return;
+    for (const [name,child] of Object.entries(value).slice(0,80)) {
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name) || ['__proto__','prototype','constructor'].includes(name)) continue;
+      const path = prefix+name;
+      if (isRecord(child)) walk(child,path+'.',depth+1);
+      else if (!Array.isArray(child)) keys.add(path);
+      if (keys.size>=80) return;
+    }
+  }
+  for (const row of rows.slice(-30)) walk(row,'',0);
+  const options = () => [...keys].map(key=>new Option(key,key));
+  $('rowKeys').replaceChildren(...options());
+  walk(base,format==='json'?'@root.':'@first.',0);
+  $('mappedKeys').replaceChildren(...options());
+}
+function evaluate(rule,{rows,base}) {
+  const field = getter(rule.completion.field,rule.format);
+  const guards = (rule.where||[]).map(x=>({get:getter(x.field,rule.format),value:x.equals}));
+  const paths = Object.fromEntries(Object.entries(rule.fields||{}).map(([k,path])=>[k,getter(path,rule.format,true)]));
+  const seen = new Set(), context = {};
+  return rows.map(row=>{
+    const candidate = rule.preset==='custom'
+      ? {session:textId(paths.sessionId(row,base)),turn:textId(paths.turnId(row,base)),answer:paths.answer?.(row,base)}
+      : builtin(rule.preset,row,context);
+    if (candidate.skip || candidate.other) return candidate;
+    let actual = field(row);
+    if (rule.preset==='codex' && rule.completion.field==='payload.type' && rule.completion.equals==='task_complete' && actual==='turn_complete') actual='task_complete';
+    if (actual===undefined) return {skip:'缺少 '+rule.completion.field};
+    if (actual!==rule.completion.equals) return {skip:typeof actual!==typeof rule.completion.equals?'完成值类型不同':'未满足完成条件'};
+    if (!guards.every(g=>g.get(row)===g.value)) return {skip:'附加条件不符'};
+    if (!candidate.session || !candidate.turn) return {skip:'缺少稳定的会话或回合 ID'};
+    const key = JSON.stringify(rule.preset==='claude-desktop'?[candidate.turn]:[candidate.session,candidate.turn]);
+    if (seen.has(key)) return {skip:'重复终态，已合并'};
+    seen.add(key);
+    const body = typeof candidate.answer==='string' && candidate.answer.trim()?'有回答':'无回答';
+    return {hit:'会话 '+candidate.session.slice(0,48)+' · 回合 '+candidate.turn.slice(0,48)+' · '+body};
+  });
+}
+</script>
+<script>
+let current, draft, uploadId = 0;
+const controls = ['name','root','pattern','format','records','field','value','kind','guard','expected','session','turn','answer','sample','filename'];
+const buffers = new Map();
+const read = key => $(key).value.trim();
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns,'svg');
+  const use = document.createElementNS(ns,'use');
+  use.setAttribute('href','#i-'+name);
+  svg.setAttribute('aria-hidden','true');
+  svg.append(use);
+  return svg;
+}
+$('theme').onclick = () => {
+  const dark = document.documentElement.dataset.theme!=='dark';
+  document.documentElement.dataset.theme = dark?'dark':'light';
+  const label = dark?'切换到浅色模式':'切换到深色模式';
+  $('theme').title = label;
+  $('theme').setAttribute('aria-label',label);
+  $('theme').replaceChildren(icon(dark?'sun':'moon'));
+};
+$('jump').onclick = () => {
+  $('matches').focus({preventScroll:true});
+  $('matches').scrollIntoView({block:'center'});
+};
+
+// The text area stays native while editing. Tokenise small previews only, never insert sample HTML.
+const sample = $('sample'), paint = $('paint');
+function alignPreview() {
+  paint.style.width = sample.clientWidth+'px';
+  paint.style.transform = 'translateY(-'+sample.scrollTop+'px)';
+}
+sample.addEventListener('scroll',alignPreview);
+new ResizeObserver(alignPreview).observe(sample);
+let previewSource;
+function buildPreview(source) {
+  paint.replaceChildren();
+  paint.classList.remove('ready');
+  if (source.length>65536) return;
+  const lines = source.split('\n');
+  if (lines.length>1200) return;
+  const nodes = document.createDocumentFragment();
+  let tokens = 0;
+  for (const [i,line] of lines.entries()) {
+    const row = document.createElement('div');
+    row.className = 'code-line';
+    row.dataset.line = i+1;
+    let offset = 0;
+    for (const token of line.matchAll(/"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+      if (++tokens>4000) return;
+      row.append(line.slice(offset,token.index));
+      offset = token.index + token[0].length;
+      const span = document.createElement('span');
+      span.className = token[0][0]!=='"' ? 'literal' : /^\s*:/.test(line.slice(offset)) ? 'key' : 'string';
+      span.textContent = token[0];
+      row.append(span);
+    }
+    row.append(line.slice(offset));
+    nodes.append(row);
+  }
+  paint.append(nodes);
+  paint.classList.add('ready');
+  alignPreview();
+}
+function paintSample(rows) {
+  if (previewSource!==sample.value) {
+    previewSource = sample.value;
+    buildPreview(previewSource);
+  }
+  for (const node of paint.querySelectorAll('.matched')) node.classList.remove('matched');
+  for (const row of rows) {
+    if (row.line && row.hit) paint.children[row.line-1]?.classList.add('matched');
+  }
+}
+
+let results = [];
+function renderResults() {
+  const list = $('results');
+  list.replaceChildren();
+  let shown = 0;
+  for (const [i,r] of results.entries()) {
+    if ($('onlyHits').checked && !r.hit) continue;
+    if (++shown>100) {
+      list.append('仅展示前 100 条，统计包含全部记录。');
+      break;
+    }
+    const line = document.createElement('div');
+    line.className = 'line'+(r.hit?' hit':r.other?' other':'');
+    const num = document.createElement('span');
+    num.className = 'number';
+    num.textContent = String(r.line??i+1).padStart(2,'0');
+    num.title = r.line?'样本行号':'记录序号';
+    const badge = document.createElement('strong');
+    badge.append(icon(r.hit?'check':r.other?'info':'skip'),r.hit?'完成':r.other?'终态':'跳过');
+    const reason = document.createElement('div');
+    reason.textContent = r.hit || r.other || r.skip;
+    line.append(num,badge,reason);
+    list.append(line);
+  }
+  list.scrollTop = 0;
+}
+$('onlyHits').onchange = renderResults;
+
+function showResults(rows,problem='') {
+  results = rows;
+  const count = rows.filter(r=>r.hit).length;
+  $('save').disabled = !count;
+  $('language').textContent = read('format').toUpperCase();
+  $('count').textContent = problem?'':rows.length+' 条记录';
+  $('summary').textContent = problem?'待校验':count+' 条完成';
+  $('summary').className = 'status'+(count?'':' warn');
+  $('onlyHits').disabled = !count;
+  if (!count) $('onlyHits').checked = false;
+  $('jump').classList.toggle('valid',!!count);
+  $('jump').replaceChildren(problem?'查看问题':count?count+' 条完成':'无匹配',icon('right'));
+  $('error').hidden = !!count;
+  $('error').textContent = problem || (count?'':'未找到符合条件的完成记录。请检查样本和条件，至少匹配一条后才能导出。');
+  renderResults();
+  paintSample(rows);
+}
+
+function update(){
+  const custom = ['json','jsonl'].includes(current);
+  for (const box of ['nameBox','custom','mapping']) $(box).hidden = !custom;
+  $('format').disabled = !custom;
+  $('recordsBox').hidden = read('format')!=='json';
+  $('json').textContent = '请先填写有效规则。';
+  if (current!=='json' && current!=='jsonl') {
+    $('mappedKeys').replaceChildren();
+    $('rowKeys').replaceChildren();
+  }
+  $('save').disabled = true;
+  draft = null;
+  try {
+    const rule = makeRule(current,read);
+    $('json').textContent = JSON.stringify(rule,null,2);
+    const file = read('filename').replaceAll('\\','/');
+    const pattern = rule.pattern.replace(/^\*\*\//,'');
+    if (!file || file.split('/').some(s=>!s||s==='.'||s==='..') || file.includes(':')) fail('请填写目录内的相对文件名');
+    const name = file.split('/').pop();
+    const [prefix,suffix] = pattern.split('*');
+    const matches = suffix===undefined ? name===prefix : name.startsWith(prefix) && name.endsWith(suffix) && name.length>=prefix.length+suffix.length;
+    if (!matches || (!rule.pattern.startsWith('**/') && file.includes('/'))) fail('样本文件名与文件匹配规则不符');
+    if (current==='claude-desktop' && name.endsWith('audit.jsonl')) fail('Claude Desktop 排除审计文件');
+    const parsed = parseSample(rule,$('sample').value);
+    suggestPaths(parsed,rule.format);
+    const hits = evaluate(rule,parsed);
+    if (parsed.lineNumbers) hits.forEach((r,i)=>r.line=parsed.lineNumbers[i]);
+    draft = rule;
+    showResults(hits);
+  } catch(e) {
+    showResults([],e.message);
+  }
+}
+function load(key,reset=false) {
+  uploadId++;
+  $('mappedKeys').replaceChildren();
+  $('rowKeys').replaceChildren();
+  if (current && !reset) buffers.set(current,Object.fromEntries(controls.map(k=>[k,$(k).value])));
+  if (reset) buffers.delete(key);
+  current = key;
+  $('choose').value = key;
+  $('selectedIcon').setAttribute('href','#i-'+key);
+  const preset = presets[key];
+  const format = key==='json'?'json':'jsonl';
+  const values = buffers.get(key) || {kind:'string',pattern:'**/*.'+format,format,filename:preset.file,...preset};
+  for (const k of controls) $(k).value = values[k]??'';
+  $('protection').textContent = preset.note;
+  $('extra').open = !!values.guard;
+  $('export').open = false;
+  $('upload').value = '';
+  $('onlyHits').checked = false;
+  sample.scrollTop = 0;
+  for (const tab of $('templates').children) tab.setAttribute('aria-pressed',String(tab.dataset.key===key));
+  update();
+}
+for (const [key,preset] of Object.entries(presets)) {
+  const button = document.createElement('button');
+  button.append(icon(key),preset.name);
+  button.dataset.key = key;
+  button.onclick = ()=>load(key);
+  $('templates').append(button);
+  $('choose').append(new Option(preset.name,key));
+}
+$('choose').onchange = ()=>load($('choose').value);
+$('reset').onclick = ()=>load(current,true);
+$('save').onclick = ()=>{
+  if (!draft || $('save').disabled) return;
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(draft,null,2)+'\n'],{type:'application/json'}));
+  link.download = current+'-session-rule.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+for (const key of controls) $(key).oninput = ()=>{
+  uploadId++;
+  if (key==='format') {
+    const target = read('format');
+    $('format').value = current;
+    load(target);
+    return;
+  }
+  update();
+};
+$('upload').onchange = async e=>{
+  const file = e.target.files[0];
+  if (!file) return;
+  const token = ++uploadId;
+  $('save').disabled = true;
+  e.target.value = '';
+  try {
+    if (file.size>1048576) fail('文件超过 1 MiB，请选择较小的脱敏样本');
+    const value = await file.text();
+    if (token!==uploadId) return;
+    $('filename').value = file.name;
+    $('sample').value = value;
+    update();
+  } catch {
+    if (token!==uploadId) return;
+    showResults([],'无法读取文件，请选择 1 MiB 以内的 UTF-8 样本。');
+  }
+};
+load('codex');
+</script>
+</body>
+</html>

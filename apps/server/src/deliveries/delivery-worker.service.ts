@@ -61,7 +61,7 @@ export const notificationContent = (
     || '未提供失败信息';
   const failed = ['failed', 'tool_failed'].includes(row.status);
   return {
-    title: `(${clientLabel(row.client)}) ${statusLabel(row.status)}`,
+    title: `(${cleanText(row.client_label) || clientLabel(row.client)}) ${statusLabel(row.status)}`,
     body: failed
       ? `提问：${truncateText(summary || '未提供', limits.taskLimit)}\n失败消息：${truncateText(failureMessage, limits.resultLimit)}`
       : `提问：${truncateText(summary || '未提供', limits.taskLimit)}\n任务结果：${truncateText(answer || '未采集到最终回答', limits.resultLimit)}`,

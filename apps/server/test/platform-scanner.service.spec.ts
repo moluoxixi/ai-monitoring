@@ -59,7 +59,16 @@ describe('PlatformScannerService', () => {
     expect(Object.values(result.platforms).every((platform) => !platform.detected)).toBe(true);
   });
 
-  it('detects an exact CLI executable without treating a desktop launcher as a CLI', () => {
+  it('does not spawn a host scan on a fresh file-only installation', () => {
+    const scanner = new PlatformScannerService({} as never, { legacyAutoStart: false } as never);
+    const scan = vi.spyOn(scanner, 'scan');
+    scanner.onModuleInit();
+    expect(scan).not.toHaveBeenCalled();
+  });
+
+  it('detects an exact CLI executable without treating a desktop launcher as a CLI', ({ onTestFinished }) => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    onTestFinished(() => { platform.mockRestore(); });
     const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
     stubProcessScan(scanner);
     const internals = scanner as unknown as {

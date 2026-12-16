@@ -1,0 +1,32 @@
+{
+  "first": {
+    "files": 32,
+    "rounds": 12,
+    "burst": {
+      "n": 384,
+      "medianMs": 18.61,
+      "p95Ms": 26.92,
+      "maxMs": 30.49
+    },
+    "elapsedMs": 865.1,
+    "nodeCpuMsIncludingWriter": 334.39,
+    "recoveredAfterSimulatedTickMs": 2015.7,
+    "events": 385,
+    "pending": 385
+  },
+  "repeat": {
+    "files": 32,
+    "rounds": 12,
+    "burst": {
+      "n": 384,
+      "medianMs": 20.21,
+      "p95Ms": 30.07,
+      "maxMs": 39.98
+    },
+    "elapsedMs": 858.84,
+    "nodeCpuMsIncludingWriter": 409.14,
+    "recoveredAfterSimulatedTickMs": 2027.52,
+    "events": 385,
+    "pending": 385
+  }
+}

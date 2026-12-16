@@ -299,10 +299,10 @@ describe('PlatformReplyDispatcherService', () => {
     }, 'desktop reply');
 
     expect(claude.dispatch).toHaveBeenNthCalledWith(1, {
-      sessionId: 'original-session', text: 'cli reply', cwd: 'D:\\project',
+      client: 'claude-cli', sessionId: 'original-session', text: 'cli reply', cwd: 'D:\\project',
     });
     expect(claude.dispatch).toHaveBeenNthCalledWith(2, {
-      sessionId: 'fork-session-1', text: 'desktop reply', cwd: 'D:\\project',
+      client: 'claude-desktop', sessionId: 'fork-session-1', text: 'desktop reply', cwd: 'D:\\project',
     });
     expect(codex.dispatch).not.toHaveBeenCalled();
   });

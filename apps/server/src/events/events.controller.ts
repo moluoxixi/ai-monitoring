@@ -1,7 +1,7 @@
-import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseIntPipe, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseIntPipe, Post, Query, Sse } from '@nestjs/common';
 import { ChannelsService } from '../channels/channels.service';
 import { DatabaseService } from '../database/database.service';
-import { ExtensionsService } from '../extensions/extensions.service';
+import { ExtensionsService, isCustomClient } from '../extensions/extensions.service';
 import { CreateEventDto } from './dto/create-event.dto';
 import { normalizeEvent } from './event-normalizer';
 import { EventIngestionService } from './event-ingestion.service';
@@ -25,6 +25,11 @@ export class EventsController {
     return this.database.listEvents(Number(limit || 100), client);
   }
 
+  @Sse('events/changes')
+  changes() {
+    return this.ingestion.changes;
+  }
+
   @Get('events/:id')
   event(@Param('id', ParseIntPipe) id: number) {
     const event = this.database.getEvent(id, true);
@@ -40,6 +45,9 @@ export class EventsController {
   @Post('events')
   ingest(@Body() body: CreateEventDto) {
     const event = normalizeEvent(body);
+    if (isCustomClient(event.client) || isCustomClient(event.source)) {
+      throw new BadRequestException('custom session sources are reserved for local file ingestion');
+    }
     const metadataRuntime = typeof event.metadata.runtime === 'string' ? event.metadata.runtime : undefined;
     const resolved = this.extensions.resolve(event.client, body.runtime || metadataRuntime);
     if (resolved === 'other') {
@@ -56,6 +64,9 @@ export class EventsController {
 
   @Post('test-notification')
   testNotification(@Body() body: { client?: string }) {
+    if (body.client && (typeof body.client !== 'string' || isCustomClient(body.client))) {
+      throw new BadRequestException('test notifications require a built-in client');
+    }
     const client = body.client && this.extensions.resolve(body.client) !== 'other' ? this.extensions.resolve(body.client) : 'codex-cli';
     const event = normalizeEvent({
       source: 'dashboard',
