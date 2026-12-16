@@ -233,6 +233,16 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
 - **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
+## v1.1.0 发布说明
+
+- 新安装默认读取 Codex CLI 和 Desktop 的本地会话。已有安装保留原监听设置。需要其他平台时可单独启用。
+- 在 **扩展 → 会话来源** 配置 JSONL 追加日志或 JSON 整体快照，按字段类型和完成值判断结果。支持样本试配、导入导出和按来源启停。自定义来源默认只在本机记录。
+- 优先处理活跃文件，支持半行续读、重启恢复及回合去重。消息页通过实时变更提示刷新，断线后回退到轮询。
+- 支持明暗主题和窄屏，目录下拉菜单可查看完整路径。Web 和容器用户请先[配置授权目录](docs/codex-first/session-sources.md#授权会话目录)。
+- 延续 QQ 引用回复，按任务 ID 定位对话，统一各渠道的消息格式。
+
+[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.0) · [性能实测和使用边界](docs/codex-first/README.md)
+
 ## v1.0.10 发布报告
 
 发布日期：2026-08-18。该版本修复 Windows GitHub Actions hosted runner 上 Claude Desktop 文件监听回归测试触发 Node/libuv `fs-event` 进程崩溃的问题，并重新发布 `v1.0.8` 引入的 QQ 引用续接功能。

@@ -22,7 +22,7 @@ jobs:
           - name: macOS Intel
             os: macos-15-intel
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-15
 
     steps:
       - name: Checkout
@@ -49,6 +49,9 @@ jobs:
       - name: Test workspaces
         run: npm test
         env:
+          # Use the runner directory to avoid Windows short paths in filesystem identity checks.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
           CHOKIDAR_USEPOLLING: ${{ runner.os == 'Windows' && '1' || '0' }}
 
       - name: Create Tauri test resource directory
