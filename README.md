@@ -234,6 +234,16 @@ Relay 收到需要通知的新事件后，先写入 SQLite outbox，再按通道
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
 - **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
+## v1.1.5 发布说明
+
+- 首页按会话汇总授权目录中的 Codex CLI 和 Desktop 记录，支持搜索、翻页和查看任务结果。安装前的旧会话也能浏览。
+- 只通知本次运行期间新完成的任务及其他已启用事件。重启、刷新、切换来源和重新绑定均不补发历史或上次运行的待发队列。已有会话的新结果仍会通知。过滤子代理回执和内部控制消息。
+- 通知通道仅保留微信、QQ、企业微信机器人和通用 Webhook。保留旧数据，停用的通道不再发送。
+- 改进从 Finder 启动时对 fnm 安装的 Codex CLI 的识别。桌面端显示启动进度，QQ 等待网关及账号就绪后才领取消息。取消扫码时保留其他通道的连接状态。
+- 移除仓库内的开发助手配置和 Trellis 工作流文件，不影响个人目录及会话数据。
+
+[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.5)
+
 ## v1.1.4 发布说明
 
 - 新装和升级会自动检测客户端。macOS 通过应用标识和可执行文件识别名为 ChatGPT.app 的 Codex。已配置平台和已记录来源在漏检后仍可查看。

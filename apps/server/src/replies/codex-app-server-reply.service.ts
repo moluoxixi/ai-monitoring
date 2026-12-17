@@ -218,7 +218,7 @@ export class CodexAppServerReplyService implements OnModuleDestroy {
     this.active.add(connection);
     try {
       await connection.request('initialize', {
-        clientInfo: { name: 'ai-monitor', title: 'AI Monitor', version: '1.1.4' },
+        clientInfo: { name: 'ai-monitor', title: 'AI Monitor', version: '1.1.5' },
         capabilities: {
           experimentalApi: input.mode === 'fork',
           optOutNotificationMethods: ['item/agentMessage/delta'],
