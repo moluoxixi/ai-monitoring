@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -131,6 +131,26 @@ describe('Codex live boundaries', () => {
     watcher.onModuleInit();
     await vi.waitFor(() => expect(db.stats()).toMatchObject({ events: 1, pending: 1 }), { timeout: 4_000 });
     expect(db.listEvents()[0]?.source_event_id).toBe('main:bootstrap:completed');
+  });
+
+  it.each(['ahead', 'rounded'])('uses record times inside the startup snapshot when mtime is %s', async (skew) => {
+    const now = Date.now();
+    const launch = now - 5_000;
+    const { path, watcher, db } = fixture(launch);
+    writeFileSync(path, lines(meta,
+      record({ type: 'task_complete', turn_id: 'boundary' }, new Date(launch).toISOString()),
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'undated' } },
+      record({ type: 'task_complete', turn_id: 'clock-skew' }, '2099-01-01T00:00:00Z'),
+      record({ type: 'task_complete', turn_id: 'initializing' }, new Date(launch + 1000).toISOString()),
+    ));
+    const fileTime = new Date(skew === 'ahead' ? now + 60_000 : launch - 500);
+    utimesSync(path, fileTime, fileTime);
+    watcher.onModuleInit();
+    await vi.waitFor(() => expect(db.stats()).toMatchObject({ events: 1, pending: 1 }), { timeout: 4_000 });
+    expect(db.listEvents()[0]?.source_event_id).toBe('main:initializing:completed');
+    appendFileSync(path, lines({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'appended' } }));
+    await vi.waitFor(() => expect(db.stats()).toMatchObject({ events: 2, pending: 2 }), { timeout: 4_000 });
+    expect(db.listEvents()[0]?.source_event_id).toBe('main:appended:completed');
   });
 
   it('reads a concurrent writer during startup without replaying earlier rows', async () => {

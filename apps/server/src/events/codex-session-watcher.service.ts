@@ -40,6 +40,7 @@ interface Baseline {
   size: number;
   mtimeMs: number;
   ctimeMs: number;
+  inspectUntil?: number;
 }
 
 const fileIdentity = (stats: Stats): string => `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
@@ -49,7 +50,7 @@ const snapshot = (stats: Stats): Baseline => ({
 });
 
 const unchangedHistory = (baseline: Baseline | undefined, stats: Stats, identity = fileIdentity(stats)): boolean =>
-  Boolean(baseline && baseline.identity === identity && baseline.size === stats.size
+  Boolean(baseline && baseline.inspectUntil === undefined && baseline.identity === identity && baseline.size === stats.size
     && baseline.mtimeMs === stats.mtimeMs && baseline.ctimeMs === stats.ctimeMs);
 
 const filesystemErrorCode = (error: unknown): string => {
@@ -98,7 +99,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
       // Only initial desktop startup includes time spent in plugin setup.
       // A rule change or re-enable always starts from its own boundary.
       this.cutoff = changed ? Date.now() : (this.desktopStartedAt ?? Date.now());
-      this.captureBaseline();
+      this.captureBaseline(changed);
       this.start();
       this.discoveryTimer = setInterval(() => {
         if (!this.watcher) this.start();
@@ -110,16 +111,20 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
   // Freeze sizes before returning from init/save. An async 'add' can already
   // include a live append and must never move this boundary forward. No file
   // contents are needed until a session changes.
-  private captureBaseline(): void {
+  private captureBaseline(changed: boolean): void {
     for (const path of this.paths(this.source.root)) {
       if (!path) continue;
       try {
         const stats = statSync(path);
-        // An external writer can finish during a large initial walk. Inspect
-        // these files using their individual record times instead of EOF.
-        const modified = Math.floor(stats.mtimeMs);
-        if (modified > this.cutoff && modified <= Date.now() && Math.floor(stats.ctimeMs) > this.cutoff) continue;
-        this.baselines.set(path, snapshot(stats));
+        // Always freeze EOF. File timestamps can lead the JS clock on Windows
+        // or be rounded down. Use mtime only to select startup candidates, then
+        // require an actual record timestamp strictly inside this launch.
+        const baseline = snapshot(stats);
+        if (!changed && stats.mtimeMs >= this.cutoff - 1_000) {
+          const capturedAt = Date.now();
+          if (capturedAt > this.cutoff) baseline.inspectUntil = capturedAt;
+        }
+        this.baselines.set(path, baseline);
       } catch (error) {
         this.warnDiscoveryFailure('inspect file', error);
       }
@@ -313,7 +318,9 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
           // An unknown file can also be a copy or a delayed discovery. Require
           // a live timestamp unless an append was actually observed.
           const stale = parsed.timestampMs !== null ? parsed.timestampMs < this.cutoff : !observed;
-          if (!live || state.offset <= skipThrough || stale) {
+          const duringStartup = baseline?.inspectUntil !== undefined && parsed.timestampMs !== null
+            && parsed.timestampMs > this.cutoff && parsed.timestampMs <= baseline.inspectUntil;
+          if (!live || (state.offset <= skipThrough && !duringStartup) || stale) {
             // A duplicate terminal can be appended with a rewritten timestamp.
             const turn = parsed.event?.metadata.turn_id;
             if (typeof turn === 'string') state.ignoredTurnIds.add(turn);
@@ -446,7 +453,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
     try {
       const size = this.fileSize(path);
       const baseline = this.baselines.get(path);
-      if (this.files.get(path)?.observedSize === size || baseline?.size === size) return;
+      if (this.files.get(path)?.observedSize === size || (baseline?.size === size && baseline.inspectUntil === undefined)) return;
       this.enqueue(path, true);
     } catch (error) {
       this.warnDiscoveryFailure('inspect file', error);
