@@ -237,8 +237,9 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
 - **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
-## v1.1.2 发布说明
+## v1.1.3 发布说明
 
+- 修复 macOS 应用签名未覆盖完整资源的问题。Apple 芯片和 Intel 版均在上传前只读挂载最终 DMG，验证应用签名及内置 Node 和 SQLite。应用采用临时签名，未经 Apple 公证。
 - 新安装默认读取 Codex CLI 和 Desktop 的本地会话。已有安装保留原监听设置。需要其他平台时可单独启用。
 - 在 **扩展 → 会话来源** 配置 JSONL 追加日志或 JSON 整体快照，按字段类型和完成值判断结果。支持样本试配、导入导出和按来源启停。自定义来源默认只在本机记录。
 - 优先处理活跃文件，支持半行续读、重启恢复及回合去重。启动时收到重复文件事件会跳过未变化的旧会话。消息页通过实时变更提示刷新，断线后回退到轮询。
@@ -246,7 +247,7 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 - 修复首次启用时因 Windows 文件创建时间偏差而误发历史消息的问题。首次扫描空目录后，停机期间创建的新文件也会在重启后读取。
 - 延续 QQ 引用回复，按任务 ID 定位对话，统一各渠道的消息格式。
 
-[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.2) · [性能实测和使用边界](docs/codex-first/README.md)
+[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.3) · [性能实测和使用边界](docs/codex-first/README.md)
 
 ## v1.0.10 发布报告
 
