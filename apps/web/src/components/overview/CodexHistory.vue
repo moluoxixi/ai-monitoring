@@ -39,7 +39,7 @@ const timestamp = (value: string) => {
         />
       </div>
     </div>
-    <p class="history-note">含安装前的会话，最近更新优先。查看历史不会发送通知。</p>
+    <p class="history-note">默认目录包含已归档会话，最近更新优先。查看历史不会发送通知。</p>
     <p v-if="sessions.error" class="read-error" role="alert">
       会话列表加载失败。<el-button link type="primary" @click="sessions.refresh">重试</el-button>
     </p>

@@ -283,6 +283,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   }
 
   private capture(reader: Reader, path: string, stats: Stats): void {
+    if (this.sources.isCodexArchiveFile(path)) return;
     const { id, rule } = reader.source;
     const startup: Baseline = { identity: identity(stats), size: stats.size };
     reader.startup.set(path, startup);
@@ -341,7 +342,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   }
 
   private observe(root: Root, path: string, stats: Stats, fromScan = false): void {
-    if (!stats.isFile()) return;
+    if (!stats.isFile() || this.sources.isCodexArchiveFile(path)) return;
     for (const reader of root.readers) {
       const { source } = reader;
       const name = relative(source.rule.root, path);

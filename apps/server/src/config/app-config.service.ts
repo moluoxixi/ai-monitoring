@@ -49,10 +49,15 @@ export class AppConfigService {
     numberValue(process.env.AIMONITOR_RECOVERABLE_FAILURE_GRACE_MS, 10 * 60_000),
   );
   readonly sessionRoots = process.env.AIMONITOR_SESSION_ROOTS?.trim() || '[]';
+  private readonly codexHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'));
   readonly codexSessionsPath = resolve(
-    process.env.AIMONITOR_CODEX_SESSIONS_PATH?.trim()
-      || resolve(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'sessions'),
+    process.env.AIMONITOR_CODEX_SESSIONS_PATH?.trim() || join(this.codexHome, 'sessions'),
   );
+  // This grant applies only to the standard Codex layout. Never derive an
+  // archive path from a user-selected session directory or a container mount.
+  readonly codexArchiveRoot = join(this.codexHome, 'archived_sessions');
+  readonly codexArchivedSessionsPath = this.codexSessionsPath === join(this.codexHome, 'sessions')
+    ? this.codexArchiveRoot : undefined;
   // Compose supplies the mount path even if Qoder is not in use.
   readonly qoderAutoStart = process.env.AIMONITOR_QODER_AUTO_START?.trim() !== '0';
   readonly qoderSessionsPath = resolve(

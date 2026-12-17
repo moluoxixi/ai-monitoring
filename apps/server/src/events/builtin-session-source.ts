@@ -47,7 +47,7 @@ export class BuiltinSessionSource {
   }
 
   accepts(path: string): boolean {
-    if (!this.enabled || !withinRoot(this.root, path)) return false;
+    if (!this.enabled || !withinRoot(this.root, path) || this.sources?.isCodexArchiveFile(path)) return false;
     return this.source
       ? matchesFile(this.source.rule, relative(this.root, path).replace(/\\/g, '/'))
       : extname(path).toLowerCase() === '.jsonl';

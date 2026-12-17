@@ -78,6 +78,8 @@ function group(threadId: string, files: IndexedFile[]): Thread {
   };
 }
 
+type DiscoveredFiles = Map<string, { root: string; stats: Stats }>;
+
 /** One on-demand scan per source revision. Never start a watcher or schedule delivery work. */
 export class CodexHistoryIndex {
   private readonly files = new Map<string, IndexedFile>();
@@ -86,16 +88,22 @@ export class CodexHistoryIndex {
   private initial = true;
   diagnostic = '';
 
-  constructor(private readonly rule: SessionRule, readonly current: () => boolean) {}
+  constructor(
+    private readonly rule: SessionRule,
+    readonly current: () => boolean,
+    private readonly archive?: string,
+  ) {}
 
-  private async discover(directory: string, found: Map<string, Stats>): Promise<void> {
-    const { root, pattern } = this.rule;
+  private async discover(root: string, directory: string, found: DiscoveredFiles): Promise<void> {
+    if (!this.current()) return;
+    const { pattern } = this.rule;
     let entries: Dirent[];
     try {
       const [stat, canonical] = await Promise.all([lstat(directory), realpath(directory)]);
       if (!stat.isDirectory() || !canonicalSessionPath(root, directory, canonical)) throw new Error();
       entries = await readdir(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (directory === this.archive && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
       this.diagnostic = directory === root ? 'Codex 会话目录不可用，请检查路径与授权' : '部分会话目录不可用';
       return;
     }
@@ -103,10 +111,10 @@ export class CodexHistoryIndex {
       const pending: Promise<void>[] = [];
       for (const entry of entries.slice(i, i + 16)) {
         const path = join(directory, entry.name);
-        if (entry.isDirectory() && pattern.startsWith('**/')) await this.discover(path, found);
+        if (entry.isDirectory() && pattern.startsWith('**/')) await this.discover(root, path, found);
         else if (entry.isFile() && matchesFile(this.rule, relative(root, path))) {
           pending.push(lstat(path).then(stats => {
-            if (stats.isFile() && stats.nlink === 1) found.set(path, stats);
+            if (stats.isFile() && stats.nlink === 1) found.set(path, { root, stats });
           }).catch(() => { this.diagnostic = '部分会话文件暂时无法读取'; }));
         }
       }
@@ -116,22 +124,23 @@ export class CodexHistoryIndex {
 
   private async scan(): Promise<void> {
     const { root } = this.rule;
-    const found = new Map<string, Stats>();
+    const found: DiscoveredFiles = new Map();
     this.diagnostic = '';
-    await this.discover(root, found);
+    await this.discover(root, root, found);
+    if (this.archive) await this.discover(this.archive, this.archive, found);
     for (const path of this.files.keys()) {
       if (found.has(path)) continue;
       this.files.delete(path);
       this.grouped = undefined;
     }
-    const changed = [...found].filter(([path, stats]) => {
+    const changed = [...found].filter(([path, { stats }]) => {
       const cached = this.files.get(path);
       return !cached || !unchanged(cached, stats);
-    }).sort((a, b) => b[1].mtimeMs - a[1].mtimeMs || a[0].localeCompare(b[0]));
+    }).sort((a, b) => b[1].stats.mtimeMs - a[1].stats.mtimeMs || a[0].localeCompare(b[0]));
     for (let i = 0; i < changed.length && this.current(); i += 2) {
-      await Promise.all(changed.slice(i, i + 2).map(async ([path]) => {
+      await Promise.all(changed.slice(i, i + 2).map(async ([path, location]) => {
         try {
-          const file = await indexFile(root, path, this.files.get(path), this.current);
+          const file = await indexFile(location.root, path, this.files.get(path), this.current);
           if (this.current()) this.files.set(path, file);
         } catch {
           this.files.delete(path);

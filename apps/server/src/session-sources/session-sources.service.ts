@@ -3,7 +3,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { AppConfigService } from '../config/app-config.service';
 import { recordValue } from '../utils/event-record';
@@ -11,6 +11,11 @@ import { canPickDirectory } from './directory-picker';
 import { approvedRoot, overlaps } from './session-roots';
 import { parseRule } from './session-rule';
 import type { BuiltinPreset, SessionRoot, SessionSource, SourceStatus } from './session-source.types';
+
+// Only the standard Codex archive is read-only. A custom source may have
+// unrelated directories with the same basename, so compare full paths.
+const archiveKey = (path: string) => process.platform === 'linux' ? path
+  : process.platform === 'darwin' ? path.replace(/^\/private(?=\/(?:tmp|var)\/)/, '').toLowerCase() : path.toLowerCase();
 
 const CUSTOM_ID = /^custom-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const MAX_SOURCES = 100;
@@ -31,6 +36,7 @@ function builtin(id: BuiltinPreset, name: string, path: string, enabled: boolean
 @Injectable()
 export class SessionSourcesService {
   private readonly logger = new Logger(SessionSourcesService.name);
+  private readonly archivePrefix?: string;
   private readonly file: string;
   private readonly roots = new Map<string, SessionRoot>();
   private readonly desktopRoots = new Map<string, SessionRoot>();
@@ -44,6 +50,7 @@ export class SessionSourcesService {
   readonly legacyAutoStart: boolean;
 
   constructor(private readonly config: AppConfigService) {
+    this.archivePrefix = config.codexArchiveRoot && archiveKey(config.codexArchiveRoot) + sep;
     this.file = join(config.dataRoot, 'session-sources.json');
     const existing = existsSync(this.file);
     const document = this.readDocument(existing);
@@ -84,6 +91,10 @@ export class SessionSourcesService {
       try { this.persist(); } catch { this.logger.warn('会话来源初始配置未写入，请检查数据目录权限'); }
     }
     if (this.corrupt) this.report('codex', { diagnostic: '会话规则文件损坏，正在使用默认设置，请修复后重启' });
+  }
+
+  isCodexArchiveFile(path: string): boolean {
+    return !!this.archivePrefix && archiveKey(path).startsWith(this.archivePrefix);
   }
 
   list(): SessionSource[] { return [...this.sources.values()]; }

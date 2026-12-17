@@ -34,6 +34,7 @@ export interface IndexedTask {
 }
 
 export interface IndexedFile {
+  root: string;
   path: string;
   stats: Stats;
   parser: FileState;
@@ -113,7 +114,7 @@ export async function indexFile(
       parser: { ...previous.parser, ownedTurnIds: new Set(previous.parser.ownedTurnIds),
         ignoredTurnIds: new Set(previous.parser.ignoredTurnIds) },
     } : {
-      path, stats, parser: emptyFileState(identity(stats), 0),
+      root, path, stats, parser: emptyFileState(identity(stats), 0),
       timestamp: '', tasks: new Map(), anchor: '', oversized: false,
     };
     const { parser } = file;
@@ -154,10 +155,11 @@ export async function indexFile(
 
 /** Decode only the answer rows for a requested page. The offsets never come from the caller. */
 export async function readAnswers(
-  root: string, file: IndexedFile, tasks: IndexedTask[], current: () => boolean,
+  file: IndexedFile, tasks: IndexedTask[], current: () => boolean,
 ): Promise<Map<IndexedTask, string>> {
   const answers = new Map<IndexedTask, string>();
   if (!tasks.some(task => task.answer)) return answers;
+  const { root } = file;
   const handle = await openSessionFile(root, file.path);
   try {
     for (const task of tasks) {

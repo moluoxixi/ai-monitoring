@@ -1,11 +1,12 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import {
-  appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
+  symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AppConfigService } from '../src/config/app-config.service';
+import { AppConfigService } from '../src/config/app-config.service';
 import { DatabaseService } from '../src/database/database.service';
 import * as parser from '../src/events/codex-session-parser';
 import { normalizeEvent } from '../src/events/event-normalizer';
@@ -32,14 +33,14 @@ const complete = (turn: string, n: number, answer = 'answer') =>
 const jsonl = (...rows: unknown[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
 
 describe('read-only Codex session history', () => {
-  let temp: string, root: string, path: string, other: string;
+  let temp: string, root: string, archive: string, path: string, other: string;
   let config: AppConfigService, sources: SessionSourcesService, database: DatabaseService;
   let service: SessionsService, api: SessionsController;
 
   function start() {
     sources = new SessionSourcesService(config);
     database = new DatabaseService(config, new ExtensionsService());
-    service = new SessionsService(sources, database);
+    service = new SessionsService(sources, database, config);
     api = new SessionsController(service);
   }
 
@@ -51,20 +52,28 @@ describe('read-only Codex session history', () => {
   beforeEach(() => {
     temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'codex-history-')));
     root = join(temp, 'sessions');
+    archive = join(temp, 'archived_sessions');
     other = join(temp, 'other');
     path = join(root, 'rollout.jsonl');
     mkdirSync(root);
     mkdirSync(other);
-    config = {
-      dataRoot: temp, dbPath: join(temp, 'history.sqlite'), codexSessionsPath: root,
-      claudeDesktopTranscriptsPath: join(temp, 'claude'), qoderSessionsPath: join(temp, 'qoder'),
-      sessionRoots: JSON.stringify([other]),
-    } as AppConfigService;
+    vi.stubEnv('CODEX_HOME', temp);
+    vi.stubEnv('AIMONITOR_DATA_ROOT', temp);
+    vi.stubEnv('AIMONITOR_DB_PATH', join(temp, 'history.sqlite'));
+    vi.stubEnv('AIMONITOR_CODEX_SESSIONS_PATH', '');
+    vi.stubEnv('AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH', join(temp, 'claude'));
+    vi.stubEnv('AIMONITOR_QODER_SESSIONS_PATH', join(temp, 'qoder'));
+    vi.stubEnv('AIMONITOR_SESSION_ROOTS', JSON.stringify([other]));
+    vi.stubEnv('AIMONITOR_DESKTOP_PICKER', '');
+    vi.stubEnv('AIMONITOR_INGEST_TOKEN', '');
+    vi.stubEnv('AIMONITOR_REPLY_TOKEN', '');
+    config = new AppConfigService();
     start();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     stop();
     rmSync(temp, { recursive: true, force: true });
   });
@@ -106,6 +115,107 @@ describe('read-only Codex session history', () => {
     expect(await list({ limit: '100' })).toEqual(first);
     expect(database.listEvents()).toEqual([]);
     expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('pages 105 active plus 5 archived threads from the standard CODEX_HOME without replaying any history', async () => {
+    expect(config.codexSessionsPath).toBe(root);
+    expect(config.codexArchivedSessionsPath).toBe(archive);
+    mkdirSync(archive);
+    for (let n = 1; n <= 105; n++) {
+      writeFileSync(join(root, n + '.jsonl'), jsonl(meta('live-' + n), complete('t', n)));
+    }
+    for (let n = 1; n <= 5; n++) {
+      writeFileSync(join(archive, n + '.jsonl'), jsonl(
+        meta('archived-' + n), prompt('已归档 ' + n), complete('t', -n, '历史回答 ' + n),
+      ));
+    }
+    const insert = vi.spyOn(database, 'insertEvent');
+    const checkpoint = vi.spyOn(database, 'commitSessionFile');
+    const first = await list({ limit: '100' });
+    const last = await list({ limit: '100', offset: '100' });
+    expect(first).toMatchObject({ total: 110, has_more: true, diagnostic: '' });
+    expect(last).toMatchObject({ total: 110, has_more: false });
+    expect(new Set([...first.items, ...last.items].map(item => item.thread_id)).size).toBe(110);
+    expect(last.items.slice(5).map(item => item.thread_id)).toEqual([
+      'archived-1', 'archived-2', 'archived-3', 'archived-4', 'archived-5',
+    ]);
+    expect((await list({ q: '已归档' })).total).toBe(5);
+    expect(JSON.stringify(last)).not.toMatch(/历史回答|archived_sessions|jsonl/);
+    expect((await api.detail('archived-5', {})).items[0]).toMatchObject({
+      turn_id: 't', task_summary: '已归档 5', answer_text: '历史回答 5', event_id: null,
+    });
+    expect(sources.get('codex')?.rule.root).toBe(root);
+    expect(sources.catalog().roots.some(grant => grant.path === archive)).toBe(false);
+    expect(insert).not.toHaveBeenCalled();
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(database.listEvents()).toEqual([]);
+    expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('follows moves between live and archive, deduplicating overlapping turns while preserving both answers', async () => {
+    const first = jsonl(meta('move'), prompt('原始问题'), complete('first', 1, '原始回答'));
+    writeFileSync(path, first);
+    expect(await list()).toMatchObject({ total: 1, diagnostic: '' });
+    mkdirSync(archive);
+    const moved = join(archive, 'rollout.jsonl');
+    renameSync(path, moved);
+    expect((await api.detail('move', {})).items[0]?.answer_text).toBe('原始回答');
+    writeFileSync(path, jsonl(meta('move'), complete('first', 1, ''), prompt('新问题'), complete('second', 2, '新回答')));
+    expect(await list()).toMatchObject({ total: 1, items: [{ thread_id: 'move', task_count: 2 }] });
+    expect((await api.detail('move', {})).items).toMatchObject([
+      { turn_id: 'second', answer_text: '新回答' }, { turn_id: 'first', answer_text: '原始回答' },
+    ]);
+    expect(readFileSync(moved, 'utf8')).toBe(first);
+    renameSync(path, join(other, 'removed.jsonl'));
+    renameSync(moved, path);
+    expect(await list()).toMatchObject({ total: 1, items: [{ task_count: 1 }] });
+    expect((await api.detail('move', {})).items[0]?.answer_text).toBe('原始回答');
+    expect(database.listEvents()).toEqual([]);
+    expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('never expands a nonstandard sessions override or a custom grant to a sibling archive', async () => {
+    const custom = join(other, 'sessions');
+    const customArchive = join(other, 'archived_sessions');
+    for (const dir of [archive, custom, customArchive]) mkdirSync(dir);
+    writeFileSync(join(custom, 'allowed.jsonl'), jsonl(meta('selected')));
+    writeFileSync(join(archive, 'standard.jsonl'), jsonl(meta('standard-archive')));
+    writeFileSync(join(customArchive, 'private.jsonl'), jsonl(meta('private')));
+    stop();
+    vi.stubEnv('AIMONITOR_CODEX_SESSIONS_PATH', custom);
+    config = new AppConfigService();
+    start();
+    expect(config.codexArchivedSessionsPath).toBeUndefined();
+    const open = vi.spyOn(files, 'openSessionFile');
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['selected']);
+    await expect(api.detail('private', {})).rejects.toThrow(NotFoundException);
+    stop();
+    vi.stubEnv('AIMONITOR_CODEX_SESSIONS_PATH', '');
+    vi.stubEnv('AIMONITOR_SESSION_ROOTS', JSON.stringify([custom]));
+    config = new AppConfigService();
+    start();
+    const rootId = sources.catalog().roots.find(r => r.path === custom)!.id;
+    const rule = { ...sources.get('codex')!.rule, root: custom };
+    sources.save({ id: 'codex', revision: 0, enabled: true, rootId, rule });
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['selected']);
+    await expect(api.detail('standard-archive', {})).rejects.toThrow(NotFoundException);
+    expect(open.mock.calls.every(([base]) => base === custom)).toBe(true);
+  });
+
+  it('rejects links inside the archive and discards its cached rows when replaced by a directory link', async () => {
+    mkdirSync(archive);
+    writeFileSync(path, jsonl(meta('active')));
+    writeFileSync(join(archive, 'archived.jsonl'), jsonl(meta('archived'), complete('t', 1)));
+    const outside = join(other, 'private.jsonl');
+    writeFileSync(outside, jsonl(meta('private')));
+    symlinkSync(other, join(archive, 'linked'), 'junction');
+    if (process.platform !== 'win32') symlinkSync(outside, join(archive, 'linked.jsonl'));
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['archived', 'active']);
+    renameSync(archive, join(temp, 'previous-archive'));
+    symlinkSync(other, archive, 'junction');
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['active']);
+    await expect(api.detail('archived', {})).rejects.toThrow(NotFoundException);
+    await expect(api.detail('private', {})).rejects.toThrow(NotFoundException);
   });
 
   it('deduplicates files and turns, reuses only a matching real event ID and leaves the outbox untouched', async () => {

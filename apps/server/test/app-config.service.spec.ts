@@ -7,6 +7,8 @@ import { AppConfigService } from '../src/config/app-config.service';
 const keys = [
   'AIMONITOR_RESOURCE_ROOT',
   'AIMONITOR_DESKTOP_PICKER',
+  'CODEX_HOME',
+  'AIMONITOR_CODEX_SESSIONS_PATH',
   'AIMONITOR_PROJECT_ROOT',
   'AIMONITOR_DATA_ROOT',
   'AIMONITOR_DB_PATH',
@@ -52,6 +54,16 @@ describe('AppConfigService desktop paths', () => {
     } finally {
       process.argv = argv;
     }
+  });
+
+  it('grants read-only archives only for the standard Codex home layout', () => {
+    const home = join(tmpdir(), 'test-codex-home');
+    setEnv({ CODEX_HOME: home, AIMONITOR_CODEX_SESSIONS_PATH: '' });
+    const standard = new AppConfigService();
+    expect(standard.codexSessionsPath).toBe(resolve(home, 'sessions'));
+    expect(standard.codexArchivedSessionsPath).toBe(resolve(home, 'archived_sessions'));
+    process.env.AIMONITOR_CODEX_SESSIONS_PATH = join(home, 'another', 'sessions');
+    expect(new AppConfigService().codexArchivedSessionsPath).toBeUndefined();
   });
 
   it('keeps resources read-only and resolves runtime files under dataRoot', () => {

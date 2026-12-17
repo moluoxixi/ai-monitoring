@@ -1,4 +1,5 @@
-import { ConflictException, Injectable, NotFoundException, type OnModuleDestroy } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, Optional, type OnModuleDestroy } from '@nestjs/common';
+import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import { codexUserText, isCodexInternalMessage } from '../events/codex-message';
 import { codexTerminalKeys } from '../events/codex-terminal-identity';
@@ -37,7 +38,11 @@ export class SessionsService implements OnModuleDestroy {
   private cached?: { source: SessionSource; index: CodexHistoryIndex };
   private readonly unsubscribe: () => void;
 
-  constructor(private readonly sources: SessionSourcesService, private readonly database: DatabaseService) {
+  constructor(
+    private readonly sources: SessionSourcesService,
+    private readonly database: DatabaseService,
+    @Optional() private readonly config?: AppConfigService,
+  ) {
     this.unsubscribe = sources.subscribe(() => {
       if (this.cached?.source !== sources.get('codex')) this.cached = undefined;
     });
@@ -59,7 +64,11 @@ export class SessionsService implements OnModuleDestroy {
     }
     if (this.cached?.source !== source) {
       const current = () => this.cached?.source === source && this.sources.get('codex') === source;
-      this.cached = { source, index: new CodexHistoryIndex(source.rule, current) };
+      // This extra read-only root is not a session source. It cannot inherit
+      // live notifications, become a selectable grant, or follow custom roots.
+      const archive = source.rootId === 'builtin-codex' && source.rule.root === this.config?.codexSessionsPath
+        ? this.config.codexArchivedSessionsPath : undefined;
+      this.cached = { source, index: new CodexHistoryIndex(source.rule, current, archive) };
     }
     return this.cached;
   }
@@ -82,7 +91,7 @@ export class SessionsService implements OnModuleDestroy {
   async detail(threadId: string, page: PageRequest) {
     const authorized = this.authorizedIndex();
     if (!authorized) throw new NotFoundException('未找到会话');
-    const { source, index } = authorized;
+    const { index } = authorized;
     const { threads } = await index.view(threadId);
     const thread = threads[0];
     if (!thread || !index.current()) throw new NotFoundException('未找到会话');
@@ -96,7 +105,7 @@ export class SessionsService implements OnModuleDestroy {
     const answers = new Map<IndexedTask, string>();
     try {
       for (const [file, tasks] of byFile) {
-        const rows = await readAnswers(source.rule.root, file, tasks, index.current);
+        const rows = await readAnswers(file, tasks, index.current);
         for (const [task, answer] of rows) answers.set(task, answer);
       }
     } catch {

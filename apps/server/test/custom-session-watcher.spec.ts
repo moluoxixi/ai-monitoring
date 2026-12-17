@@ -23,6 +23,7 @@ function setup() {
   mkdirSync(root);
   const config = {
     dataRoot: dir, dbPath: join(dir, 'monitor.db'), sessionRoots: JSON.stringify([root]),
+    codexArchiveRoot: join(root, 'archived_sessions'),
     codexSessionsPath: join(dir, 'codex'), claudeDesktopTranscriptsPath: join(dir, 'claude'),
     qoderSessionsPath: join(dir, 'qoder'), answerCaptureGraceMs: 0,
   } as AppConfigService;
@@ -63,6 +64,25 @@ function setup() {
 }
 
 describe('custom session file sources', () => {
+  it('does not ingest the standard archive when a custom rule monitors an ancestor', async () => {
+    const { root, watcher, database, add, status } = setup();
+    const archive = join(root, 'archived_sessions');
+    const unrelated = join(root, 'another', 'archived_sessions');
+    mkdirSync(archive);
+    mkdirSync(unrelated, { recursive: true });
+    const archived = join(archive, 'old.jsonl');
+    writeFileSync(archived, '{"sessionId":"s"}\n');
+    const id = add({}, true);
+    watcher.onModuleInit();
+    await watcher.readyFor(id);
+    appendFileSync(archived, '{"id":"archived","done":true}\n');
+    writeFileSync(join(archive, 'new.jsonl'), '{"sessionId":"s"}\n{"id":"archive-new","done":true}\n');
+    writeFileSync(join(unrelated, 'live.jsonl'), '{"sessionId":"s"}\n{"id":"live","done":true}\n');
+    await wait(() => expect(database.stats()).toMatchObject({ events: 1, pending: 1 }));
+    expect(status(id).files).toBe(1);
+    expect(database.listEvents()[0]?.metadata.turn_id).toBe('live');
+  });
+
   it('seeds already present records even when their file clock is ahead of the process clock', async () => {
     const { root, add, watcher, database } = setup();
     const file = join(root, 'stream.jsonl');
