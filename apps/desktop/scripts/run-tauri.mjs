@@ -19,7 +19,12 @@ if (!existsSync(tauriScript)) {
 }
 
 let result
-if (process.platform === 'win32' && !findWindowsLinker()) {
+if (process.platform === 'darwin' && mode === 'build' && extraArgs.length === 0) {
+  result = spawnSync('bash', [join(desktopRoot, 'scripts', 'package-macos.sh'), process.arch], {
+    cwd: desktopRoot,
+    stdio: 'inherit',
+  })
+} else if (process.platform === 'win32' && !findWindowsLinker()) {
   const devCommand = findWindowsDevCommand()
   if (!devCommand) {
     throw new Error('Visual Studio C++ Build Tools are not installed. Run npm run desktop:install-windows-runtime.')

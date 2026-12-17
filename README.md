@@ -122,7 +122,11 @@ npm run desktop:build
 
 桌面包默认内置固定版本的 OpenClaw、QQ 插件、微信插件和 AI Monitor 引用回复插件，用户无需另装 Node.js 或 OpenClaw；首次使用仍需在界面扫码登录，凭据不会写进安装包。Windows 和 macOS 必须分别在目标系统构建，因为安装包会嵌入当前系统的 Node runtime 与 `better-sqlite3` 原生模块；macOS 还需按 Intel/Apple Silicon 分别构建，除非另行配置 universal pipeline。
 
-仓库提供 `desktop-build` GitHub Actions（手动触发或推送 `v*` 标签）分别构建 Windows x64、macOS Intel 和 macOS Apple Silicon 安装包；手动构建产物位于 Actions artifacts，`v*` 标签构建还会把 MSI/EXE/DMG 汇总到对应 GitHub Release。当前未配置 Windows 代码签名或 macOS 签名/公证，公开分发前应接入平台证书。
+仓库提供 `desktop-build` GitHub Actions（手动触发或推送 `v*` 标签）分别构建 Windows x64、macOS Intel 和 macOS Apple Silicon 安装包。手动构建产物位于 Actions artifacts，`v*` 标签构建还会把 MSI/EXE/DMG 汇总到对应 GitHub Release。Windows 安装包未配置代码签名。
+
+**macOS 安装**　Apple 芯片选 `aarch64.dmg`，Intel 处理器选 `x64.dmg`。打开镜像，将 **AI Monitor** 拖入「应用程序」，推出镜像后从「应用程序」启动。
+
+新构建使用临时签名（ad-hoc）校验应用完整性，未经 Apple 公证，首次启动仍可能出现提示。若提示「无法验证开发者」，仅在确认下载来源可信且 SHA-256 与发布页一致后，前往「系统设置 → 隐私与安全性」，找到 AI Monitor 并选择「仍要打开」。若提示「已损坏」，请停止安装并核对版本与校验值。
 
 Tauri 会优先复用 `127.0.0.1:8787` 上健康的通知中心；没有服务时启动 Node sidecar，并等待 `/api/health` 后再打开本地页面。这样已安装的 AI hooks 不需要改成随机端口。桌面构建默认把固定版本的 OpenClaw、QQ 插件和微信插件一起打进安装包，首次启动自动把插件准备到用户数据目录并启动 `127.0.0.1:18789` Gateway。若该端口已有外部 Gateway，桌面端会拒绝复用，因为无法验证其插件 state 和回复令牌；可先关闭外部 Gateway，或继续使用它所连接的现有通知中心。首次构建/首次启动需要访问 npm 下载或校验插件，QQ/微信扫码登录仍需用户在页面中完成。SQLite、用户设置、绑定、OpenClaw 登录状态和通知 outbox 使用系统用户数据目录，不会写入安装包。可通过 `AIMONITOR_OPENCLAW_CLI_PATH` 使用外部 CLI，或设置 `AIMONITOR_DESKTOP_SKIP_OPENCLAW_INSTALL=1` 构建不含 OpenClaw 的精简包。
 

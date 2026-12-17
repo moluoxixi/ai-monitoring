@@ -93,8 +93,11 @@ unless a universal build pipeline is configured.
 The `desktop-build` GitHub Actions workflow builds Windows x64, macOS Intel and
 macOS Apple Silicon packages. Manual runs retain the bundles as workflow
 artifacts; a `v*` tag also publishes MSI/EXE/DMG files to the matching GitHub
-Release. Signing and notarization are intentionally separate release secrets
-and are not configured in this repository.
+Release. The default macOS build signs the complete app ad hoc after checking
+native dependencies. It mounts the final DMG read-only and verifies the app
+seal, target architecture, bundled Node and a SQLite query before upload.
+This does not establish developer identity or provide Apple notarization.
+See the [macOS installation instructions](../../README.md#桌面-apptauri).
 
 The build prepares `src-tauri/resources/` with the Vue/Nest output, runtime
 scripts, a platform Node executable, and production server dependencies. This
