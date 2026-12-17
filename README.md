@@ -1,21 +1,21 @@
 # AI Coding Monitor
 
-本仓库提供本地 AI 任务消息监控中心：保存任务提问、回答、失败原因和通知投递状态，并通过 [OpenClaw](https://github.com/openclaw/openclaw) 及腾讯维护的通道插件发送 QQ/微信消息。本仓库提供 Windows 源码快速部署、Windows/macOS 桌面安装包、官方 hooks/notify 接入、可靠通知 outbox 和统一入口。
+本仓库提供本地 AI 任务消息监控中心：保存任务提问、回答、失败原因和通知投递状态，并通过 [OpenClaw](https://github.com/openclaw/openclaw) 及腾讯维护的通道插件发送微信、QQ 消息，也可直接投递到企业微信机器人和通用 Webhook。本仓库提供 Windows 源码快速部署、Windows/macOS 桌面安装包、官方 hooks/notify 接入、可靠通知 outbox 和统一入口。
 
 ## 架构
 
-**首次安装默认读取 Codex CLI / Desktop 的会话文件。** 使用 Codex 本地持久化会话时，无需安装 hook、修改 Codex 配置或更换启动命令。已有数据库的安装保留原来的监听行为。
+**首次安装默认读取 Codex CLI / Desktop 的会话文件。** 使用 Codex 本地持久化会话时，无需安装 hook、修改 Codex 配置或更换启动命令。升级保留已有的来源配置、绑定和投递记录。
 
 在 **扩展 → 会话来源** 选择内置模板或新增 JSONL / JSON 来源，指定目录、文件名规则和完成条件。试配后保存即可生效。自定义来源默认只在本机记录。详见[配置和部署示例](docs/codex-first/session-sources.md)、[架构与性能实测](docs/codex-first/README.md)。也可以下载[离线试配页](docs/codex-first/session-lab.html)生成规则草稿。
 
 ```text
 Claude CLI
   -> 官方 Claude hooks
-  -> 通知中心 :8787 -> OpenClaw / Apprise
+  -> 通知中心 :8787
 
 Claude Desktop
   -> Desktop session transcript watcher
-  -> 通知中心 :8787 -> OpenClaw / Apprise
+  -> 通知中心 :8787
 
 Codex CLI
   -> Codex session watcher（可选 notify multiplexer / App Server proxy）
@@ -40,15 +40,15 @@ Codex App Server 客户端
 
 Qoder CLI
   -> ~/.qoder/projects session watcher（entrypoint=cli + end_turn）
-  -> 通知中心 :8787 -> OpenClaw / Apprise
+  -> 通知中心 :8787
 
 Qoder Desktop
   -> ~/.qoder/projects/**/transcript + Qoder window*/agent.log completed state
-  -> 通知中心 :8787 -> OpenClaw / Apprise
+  -> 通知中心 :8787
 
 Qoder Quest
   -> .session.execution transcript + Qoder questWindow/agent.log completed state
-  -> 通知中心 :8787 -> OpenClaw / Apprise
+  -> 通知中心 :8787
 
 Hermes CLI
   -> 官方 on_session_end / api_request_error shell hooks
@@ -69,7 +69,11 @@ Cursor Desktop
 
 通知中心的入口是 `8787`。在「消息」中可以搜索或按来源和状态筛选，点击任务查看回答正文。在「扩展」中可查看客户端检测结果、管理文件监听规则、配置全局通知通道及消息长度。
 
-首页分别显示检测到的客户端数量、已启用来源发现的会话文件数和累计入库的事件数。Codex CLI 与 Desktop 共用一个会话目录。单个文件可能没有新事件，也可能产生多条任务结果、工具错误或诊断记录。新安装默认只增量监听 Codex，重启沿用已有进度。切换到「所有已记录来源」可查看未选平台和其他来源的历史事件。列表默认显示最近 100 条，点选一个来源后会单独查询该来源最近 100 条。
+首页默认打开「Codex 会话」。在当前授权目录内，CLI 和 Desktop 的主会话按真实会话 ID 合并，按最近更新时间排序。安装前的记录、停机期间的记录和没有新增事件的会话均可浏览。可搜索任务摘要或会话 ID，打开会话后分页查看各回合的任务、回答和失败原因。首次浏览会在本机建立内存索引，之后增量解析变化的文件。读取历史不会产生事件或投递。
+
+「实时事件」保留各平台已经记录的事件和投递详情，可按来源和状态筛选。此视图按来源读取最近 100 条事件，Codex 会话列表和会话内任务支持翻页。
+
+只有本次运行期间监听到且已启用通知的新结果才会进入发送队列。已有会话中追加的新结果也会正常通知。启动、升级、刷新、重扫、切换来源和重新绑定均不补推旧事件。上次退出前未发送的队列只供查看，原始记录仍保留。子代理回执、系统上下文和内部协作消息不会作为用户提问发送。
 
 通知中心采用标准 npm workspace：`apps/web` 是 Vue 3 + Vite + Element Plus，`apps/server` 是 NestJS。扩展、事件、数据库、通道 provider、投递 worker 和页面组件均为独立模块。Codex、Claude、Qoder、Hermes、Cursor 都有独立适配器；只有稳定 session、数据库、协议或官方 hook 数据源经过验收后，平台才会报告“已验证可用”。
 
@@ -108,7 +112,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ## 桌面 App（Tauri）
 
-仓库同时提供可选的 Tauri 2 桌面壳，适合希望登录后自动启动通知中心、使用独立窗口并避免手工管理 `8787` 服务的用户。桌面端不重写 Nest 监控逻辑，而是启动同一个 Node sidecar；因此 Codex、Claude、Qoder、Hermes、Cursor 的监听和 QQ/微信通道保持一致。
+仓库同时提供可选的 Tauri 2 桌面壳，适合希望登录后自动启动通知中心、使用独立窗口并避免手工管理 `8787` 服务的用户。桌面端不重写 Nest 监控逻辑，而是启动同一个 Node sidecar；因此 Codex、Claude、Qoder、Hermes、Cursor 的监听和四个通知通道保持一致。
 
 前置条件：Node.js 24.15+（或 22.22.3+）、Rust。Windows 还需要 Visual Studio Build Tools + Windows SDK 和 WebView2；macOS 需要 Xcode Command Line Tools。先运行 `npm run desktop:check` 检查环境；Windows 缺少 MSVC 时运行 `npm run desktop:install-windows-runtime`（管理员 PowerShell），macOS 缺少 Apple 工具链时运行 `npm run desktop:install-macos-runtime` 并完成系统安装提示。开发运行：
 
@@ -122,7 +126,7 @@ npm run desktop:dev
 npm run desktop:build
 ```
 
-桌面包默认内置固定版本的 OpenClaw、QQ 插件、微信插件和 AI Monitor 引用回复插件，用户无需另装 Node.js 或 OpenClaw；首次使用仍需在界面扫码登录，凭据不会写进安装包。Windows 和 macOS 必须分别在目标系统构建，因为安装包会嵌入当前系统的 Node runtime 与 `better-sqlite3` 原生模块；macOS 还需按 Intel/Apple Silicon 分别构建，除非另行配置 universal pipeline。
+桌面包默认内置固定版本的 OpenClaw、QQ 插件、微信插件和 AI Monitor 引用回复插件，用户无需另装 Node.js 或 OpenClaw；首次使用微信或 QQ 通道时需在界面扫码登录，凭据不会写进安装包。Windows 和 macOS 必须分别在目标系统构建，因为安装包会嵌入当前系统的 Node runtime 与 `better-sqlite3` 原生模块；macOS 还需按 Intel/Apple Silicon 分别构建，除非另行配置 universal pipeline。
 
 仓库提供 `desktop-build` GitHub Actions（手动触发或推送 `v*` 标签）分别构建 Windows x64、macOS Intel 和 macOS Apple Silicon 安装包。手动构建产物位于 Actions artifacts，`v*` 标签构建还会把 MSI/EXE/DMG 汇总到对应 GitHub Release。Windows 安装包未配置代码签名。
 
@@ -132,11 +136,11 @@ npm run desktop:build
 
 Tauri 会优先复用 `127.0.0.1:8787` 上健康的通知中心。需要启动服务时，桌面端会把插件模板复制到用户数据目录，修复安装路径，并启动仅监听本机的 OpenClaw Gateway 和 Node 服务。模板完整时无需联网重装插件。SQLite、绑定、登录态与通知队列保存在用户数据目录，升级不会用模板覆盖现有目录。
 
-自管 Gateway 默认使用 `127.0.0.1:18789`。端口被占用时请关闭冲突的进程，或设置 `AIMONITOR_OPENCLAW_GATEWAY_PORT`。启动、健康检查和 OpenClaw 命令共用同一份配置和凭据。未提供凭据时，桌面端在内存中生成独立的随机令牌，每次启动更换。请勿将 `AIMONITOR_REPLY_TOKEN` 用作网关令牌。可通过 `AIMONITOR_OPENCLAW_CLI_PATH` 指定 CLI。
+自管 Gateway 默认使用 `127.0.0.1:18789`。端口被占用时请关闭冲突的进程，或设置 `AIMONITOR_OPENCLAW_GATEWAY_PORT`。桌面端会显示插件检查和本地服务启动进度。托管网关与 OpenClaw 命令共用同一份配置和凭据。未提供凭据时，桌面端在内存中生成独立的随机令牌，每次启动更换。请勿将 `AIMONITOR_REPLY_TOKEN` 用作网关令牌。可通过 `AIMONITOR_OPENCLAW_CLI_PATH` 指定 CLI。
 
 ## Docker 快速部署
 
-Docker 方案包含通知中心、Apprise、OpenClaw Gateway 和已固定版本的 QQ/微信插件。数据库、绑定信息和本地配置统一保存在宿主机 `data` 目录，OpenClaw 运行状态保存在 Compose 具名卷中。容器启动时会校验卷中的插件，只有插件缺失、损坏或版本漂移时才从 npm 恢复固定版本。
+Docker 方案包含通知中心、OpenClaw Gateway 和已固定版本的 QQ/微信插件。数据库、绑定信息和本地配置统一保存在宿主机 `data` 目录，OpenClaw 运行状态保存在 Compose 具名卷中。容器启动时会校验卷中的插件，只有插件缺失、损坏或版本漂移时才从 npm 恢复固定版本。
 
 前置条件是 Docker Desktop、Linux containers 和 Docker Compose v2：
 
@@ -184,35 +188,22 @@ Codex CLI/Desktop、Claude CLI/Desktop 和 Qoder CLI 完成通知支持引用回
 
 微信也可在通知中心点击“绑定”。服务调用腾讯插件官方 `openclaw channels login --channel openclaw-weixin` 流程，并把插件生成的二维码显示在页面中；扫码确认后，需要先在微信中给机器人发送任意一条消息，使腾讯协议签发主动回复所需的 context token。页面验证该 token 已由插件落盘后，才会读取当前账号 ID 和扫码用户 ID 作为通知路由并显示绑定成功。本项目自己的绑定文件不保存微信 token，也不会通过“最近私聊”猜测接收目标。
 
-QQ 通知由 OpenClaw Gateway 的官方 `cron --announce` 路径投递，确保复用已运行的 QQ Bot 连接；微信通知使用标准 `message send --json` 直连接口；Apprise/PushPlus 使用 Apprise CLI。上述 provider 都只接收通知中心已经渲染好的完整文本，不再分别拼接标题或正文。正文不经过模型改写，Gateway/插件未确认时不会标记为成功。腾讯微信插件 2.4.6 的 direct-send 入口不会自动恢复已落盘的 context token，Docker 启动入口会校验固定插件版本并应用跨平台兼容补丁，防止 CLI 返回消息 ID 但微信未实际展示。明确失败时按退避策略重试。若远端可能已投递但缺少可靠回执，会停止自动重试。此时请先核实接收结果，避免重复通知。
+QQ 通知由 OpenClaw Gateway 的官方 `cron --announce` 路径投递，确保复用已运行的 QQ Bot 连接；微信通知使用标准 `message send --json` 直连接口。四个通道都接收通知中心渲染的同一份完整文本。正文不经过模型改写，Gateway/插件未确认时不会标记为成功。腾讯微信插件 2.4.6 的 direct-send 入口不会自动恢复已落盘的 context token，Docker 启动入口会校验固定插件版本并应用跨平台兼容补丁，防止 CLI 返回消息 ID 但微信未实际展示。明确失败时按退避策略重试。若远端可能已投递但缺少可靠回执，会停止自动重试。此时请先核实接收结果，避免重复通知。
 
 ## 通知通道
 
-在「扩展 → 全局通知通道」中可分别管理 QQ、微信、PushPlus 和 Apprise 通道。所有来源共用这些绑定。未绑定时，事件只在本地保存。QQ 或微信换号、解绑后，旧收件人尚未发出的通知会停止自动投递，其他通道不受影响。已经交给外部服务的消息无法撤回。
+在「扩展 → 全局通知通道」中可管理**微信、QQ、企业微信机器人、通用 Webhook**。各来源共用绑定，按来源设置向所有已绑定通道分别投递。未绑定时只在本地记录事件。取消绑定或更换收件目标后，旧目标尚未发出的通知停止投递，其他通道不受影响。外部服务已接收的消息无法撤回。
 
-扫码窗口支持刷新、取消和超时重试。刷新后旧二维码失效。微信首次连接请先给机器人发一条消息。遇到额外的手机验证时请按官方客户端提示处理，通知中心不收集验证码。
+桌面端等待网关确认绑定的 QQ 账号已连接后，才领取本次运行中的 QQ 消息。等待期间不消耗重试次数，其他通道可独立投递。连接中断时会自动复查，取消扫码不会清除既有绑定。若消息可能已送达但无法核实回执，系统会停止自动重试。
 
-PushPlus Token 单独保存在 `data/pushplus-binding.json`，其它 Apprise 平台配置保存在 `data/apprise-channels.json`。文件只落在本机并使用受限权限与原子替换写入；通道状态、日志和 API 错误不会返回 Token、密码或完整通知 URL。绑定阶段使用 Apprise `--dry-run` 校验配置格式，不会发送测试消息；需要验证真实可达性时，使用扩展页的“测试通知”。
+微信和 QQ 使用扫码绑定。扫码窗口支持刷新、取消和超时重试。刷新后旧二维码失效。微信首次连接请先给机器人发一条消息。额外的手机验证请按官方客户端提示处理，通知中心不收集验证码。
 
-所有已绑定通道同时生效：新事件会为每个通道创建独立 outbox 投递，一个平台失败不会阻塞其它平台。推荐在中国大陆使用企业微信、钉钉或飞书作为第二出口，并用邮件兜底；Telegram 和 Discord 需要可稳定访问对应服务的网络环境。
+企业微信机器人和通用 Webhook 由通知中心直接请求，无需安装 Apprise 或启用 OpenClaw。绑定仅在本机校验配置格式。扩展页的“测试通知”会向该来源已启用的全部绑定通道发送一条新消息，请在消息详情中查看各通道的投递结果。
 
-`AIMONITOR_APPRISE_URLS` 只作为高级兼容入口，可继续挂载注册表之外的 Apprise URL：
+- **企业微信机器人**支持完整的群机器人 Webhook URL 或 Key。文本超过 2,048 个 UTF-8 字节时按顺序分段，所有分段均返回 `errcode: 0` 才算成功。回执不明或只送达部分内容时停止自动重试。
+- **通用 Webhook**建议使用 HTTPS 和默认的 POST，可选填 Bearer Token。也支持 PUT、DELETE 和 GET。各方法均在 JSON 请求体的 `body` 字段中传递完整通知，接收端须支持读取请求体。HTTP 2xx 表示接收成功，请直接填写最终接收地址，服务不会跟随重定向。
 
-```env
-# 企业微信群机器人
-AIMONITOR_APPRISE_URLS=wecombot://YOUR_WEBHOOK_KEY
-
-# 多个 URL 用英文逗号分隔
-AIMONITOR_APPRISE_URLS=SERVICE_URL_1,SERVICE_URL_2
-```
-
-配置后可手工启动通知 relay：
-
-```powershell
-.\scripts\run-relay.ps1
-```
-
-环境变量通道以只读兼容项运行，不能在页面解绑；新配置应优先使用页面绑定。
+企业微信和通用 Webhook 继续使用 `data/apprise-channels.json`（可用 `AIMONITOR_APPRISE_CHANNELS_PATH` 指定路径）。文件包含敏感凭据，请勿分享。升级保留其他平台的旧配置和投递记录，已停用的平台和旧的 `AIMONITOR_APPRISE_URLS` 环境变量不再参与绑定或投递。
 
 ## 任务结果与长度限制
 
@@ -222,7 +213,7 @@ AIMONITOR_APPRISE_URLS=SERVICE_URL_1,SERVICE_URL_2
 
 QQ 入站回复使用 `AIMONITOR_REPLY_TOKEN`，未单独配置时回退到 `AIMONITOR_INGEST_TOKEN`；两者均为空时 reply endpoint 必须拒绝请求。桌面 App 会在用户数据目录生成受限权限的本地回复令牌并同时注入 Gateway 与 server。可用 `AIMONITOR_REPLY_ROUTE_TTL_DAYS` 调整 route 有效天数，用 `AIMONITOR_CODEX_COMMAND`、`AIMONITOR_CLAUDE_COMMAND`、`AIMONITOR_QODER_COMMAND` 分别指定 Codex、Claude 和 Qoder CLI。Docker 默认会安装并加载引用回复插件，但 Compose 内的 Monitor 无法直接启动宿主机 CLI；若要在容器部署中续接会话，需要显式提供容器内可执行的 CLI、认证、项目目录和可写会话数据，否则 endpoint 会返回明确的启动错误。
 
-Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指数退避，连续 10 次失败后进入 `dead` 状态。这个保证从 relay 成功接收事件开始，生产者到 relay 的短暂不可用会记录到 stderr，但当前没有跨进程的入口持久队列。
+Relay 收到需要通知的新事件后，先写入 SQLite outbox，再按通道独立投递。明确失败时采用指数退避，连续 10 次失败后进入 `dead` 状态。这个保证从 relay 成功接收事件开始，生产者到 relay 的短暂不可用会记录到 stderr，但当前没有跨进程的入口持久队列。
 
 ## 错误检测边界
 
@@ -354,22 +345,3 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 | OpenClaw Gateway | `127.0.0.1:18789` | 后台 QQ/微信机器人网关，不作为用户入口 |
 
 可用 `.\scripts\install-task.ps1` 将通知 relay 注册为当前用户登录时启动项。脚本优先使用 Task Scheduler；权限不足时自动回退到当前用户 Startup 快捷方式，无需管理员权限。两种入口都会通过 supervisor 运行 relay，服务意外退出后等待 5 秒自动重启，运行日志写入 `data/relay-supervisor.log`。手工前台调试仍使用 `.\scripts\run-relay.ps1`；使用 `.\scripts\install-task.ps1 -Remove` 可移除自启动。
-
-<!-- AIRULES:TRELLIS:START -->
-
-## Trellis 工作流
-
-本项目使用 Trellis 管理 AI 辅助开发流程。在本项目中使用 AI 编程助手时，可以直接发送以下提示词：
-
-```text
-请使用 Trellis 开始处理这个需求：<描述需求>
-请使用 Trellis 继续当前任务。
-请使用 Trellis 检查当前改动。
-请使用 Trellis 完成本次工作。
-```
-
-AI 编程助手会根据当前宿主选择可用的命令或技能。项目的工作流、任务和规范状态位于 `.trellis/`。
-
-将接口文档、业务说明等文本资料放入 `.trellis/knowledge/sources/`。AI 会在每次对话时检查内容差异，把资料按业务域和稳定实体整理到 `.trellis/knowledge/library/`，并更新 `.trellis/knowledge/index.md`；只有遇到会实质影响整理结果的歧义时才会询问。
-
-<!-- AIRULES:TRELLIS:END -->

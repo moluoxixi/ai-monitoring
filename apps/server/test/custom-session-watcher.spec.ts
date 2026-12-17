@@ -33,7 +33,7 @@ function setup() {
   const ingestion = new EventIngestionService(database, config, extensions, {
     markMonitorVerified: vi.fn(), snapshot: () => ({ hasVisiblePreference: false }),
   } as never);
-  const channels = { deliveryChannels: vi.fn(() => ['test-channel']) } as unknown as ChannelsService;
+  const channels = { deliveryChannels: vi.fn(() => ['apprise-webhook']) } as unknown as ChannelsService;
   const watcher = new CustomSessionWatcherService(sources, database, channels, ingestion);
   const add = (rule: Partial<SessionRule> = {}, notify = false) => {
     const result = sources.save({
@@ -78,20 +78,61 @@ describe('custom session file sources', () => {
     expect(database.listEvents()[0]?.metadata.turn_id).toBe('new');
   });
 
-  it('recovers new offline files after an empty initial scan even if the process clock was ahead', async () => {
+  it('skips new offline files after an empty initial scan even with a fast process clock', async () => {
     const { root, add, watcher, database, config, ingestion, channels } = setup();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
     let id: string;
-    try { id = add(); } finally { clock.mockRestore(); }
+    try { id = add({}, true); } finally { clock.mockRestore(); }
     watcher.onModuleInit();
     await watcher.readyFor(id);
     await watcher.onModuleDestroy();
-    writeFileSync(join(root, 'offline.jsonl'), '{"sessionId":"s","id":"offline","done":true}\n');
+    const file = join(root, 'offline.jsonl');
+    writeFileSync(file, '{"sessionId":"s","id":"offline","done":true}\n');
     const restart = new CustomSessionWatcherService(new SessionSourcesService(config), database, channels, ingestion);
     restart.onModuleInit();
     try {
       await restart.readyFor(id);
-      expect(database.listEvents().map(event => event.metadata.turn_id)).toEqual(['offline']);
+      expect(database.stats()).toMatchObject({ events: 0, pending: 0 });
+      appendFileSync(file, '{"id":"live","done":true}\n');
+      await wait(() => expect(database.stats()).toMatchObject({ events: 1, pending: 1 }));
+      expect(database.listEvents().map(event => event.metadata.turn_id)).toEqual(['live']);
+    } finally { await restart.onModuleDestroy(); }
+  });
+
+  it('isolates offline changes and catches writes during initialization before Chokidar is ready', async () => {
+    const { root, add, watcher, database, config, ingestion, channels } = setup();
+    const log = join(root, 'log.jsonl');
+    const snapshot = join(root, 'state.json');
+    const state = (...ids: string[]) => JSON.stringify({ session: 's', turns: ids.map(id => ({ id, done: true })) });
+    const line = (id: string) => JSON.stringify({ sessionId: 's', id, done: true }) + '\n';
+    writeFileSync(log, line('history'));
+    writeFileSync(snapshot, state('old'));
+    const stream = add({}, true);
+    const json = add({
+      pattern: 'state.json', format: 'json', records: 'turns', fields: { sessionId: '@root.session', turnId: 'id' },
+    }, true);
+    watcher.onModuleInit();
+    await Promise.all([watcher.readyFor(stream), watcher.readyFor(json)]);
+    appendFileSync(log, line('retained'));
+    await wait(() => expect(database.stats()).toMatchObject({ events: 1, pending: 1 }));
+    await watcher.onModuleDestroy();
+
+    appendFileSync(log, line('offline-log'));
+    writeFileSync(snapshot, state('old', 'offline-snapshot'));
+    const restart = new CustomSessionWatcherService(new SessionSourcesService(config), database, channels, ingestion);
+    restart.onModuleInit();
+    try {
+      appendFileSync(log, line('live-log'));
+      writeFileSync(snapshot + '.tmp', state('old', 'offline-snapshot', 'live-snapshot'));
+      renameSync(snapshot + '.tmp', snapshot);
+      writeFileSync(join(root, 'new.jsonl'), line('first-write'));
+      await Promise.all([restart.readyFor(stream), restart.readyFor(json)]);
+      await wait(() => expect(database.stats()).toMatchObject({ events: 4, pending: 4 }));
+      expect(database.listEvents().map(event => event.metadata.turn_id).sort())
+        .toEqual(['first-write', 'live-log', 'live-snapshot', 'retained']);
+      appendFileSync(log, line('offline-log') + line('live-log') + line('next'));
+      await wait(() => expect(database.stats()).toMatchObject({ events: 5, pending: 5 }));
+      expect(database.listEvents()[0]?.metadata.turn_id).toBe('next');
     } finally { await restart.onModuleDestroy(); }
   });
 
@@ -112,6 +153,22 @@ describe('custom session file sources', () => {
     renameSync(snapshot + '.tmp', snapshot);
     await wait(() => expect(database.listEvents()).toHaveLength(2));
     expect(database.listEvents().map(event => event.metadata.turn_id).sort()).toEqual(['job', 'live']);
+  });
+
+  it('keeps an active reader’s boundary when a sibling rule on the same directory is added', async () => {
+    const { root, add, database, watcher } = setup();
+    const log = join(root, 'log.jsonl');
+    writeFileSync(log, '{"sessionId":"s","id":"history","done":true}\n');
+    writeFileSync(join(root, 'state.json'), '{"id":"history","done":true}');
+    watcher.onModuleInit();
+    const stream = add({}, true);
+    appendFileSync(log, '{"id":"live","done":true}\n');
+    const json = add({
+      pattern: 'state.json', format: 'json', fields: { sessionId: 'id', turnId: 'id' },
+    }, true);
+    await Promise.all([watcher.readyFor(stream), watcher.readyFor(json)]);
+    expect(database.stats()).toMatchObject({ events: 1, pending: 1 });
+    expect(database.listEvents()[0]?.metadata.turn_id).toBe('live');
   });
 
   it('skips oversized lines through the next newline and recovers the first valid header', async () => {
@@ -157,8 +214,6 @@ describe('custom session file sources', () => {
     expect(database.listEvents()).toHaveLength(0);
     await watcher.onModuleDestroy();
 
-    appendFileSync(file, terminal.subarray(cut));
-    appendFileSync(file, 'broken\n{"id":1,"done":true}\n{"id":2,"done":true}\n{"id":3,"done":"true"}\n');
     const fresh = new SessionSourcesService(config);
     const extensions = new ExtensionsService(fresh);
     const reopened = new DatabaseService(config, extensions);
@@ -166,6 +221,8 @@ describe('custom session file sources', () => {
     const restart = new CustomSessionWatcherService(fresh, reopened, channels, ingestion);
     restart.onModuleInit();
     try {
+      appendFileSync(file, terminal.subarray(cut));
+      appendFileSync(file, 'broken\n{"id":1,"done":true}\n{"id":2,"done":true}\n{"id":3,"done":"true"}\n');
       await wait(() => expect(reopened.listEvents()).toHaveLength(1));
       const event = reopened.listEvents()[0]!;
       expect(reopened.getEvent(event.id, true)).toMatchObject({
@@ -208,7 +265,7 @@ describe('custom session file sources', () => {
     writeFileSync(file, state(true, 'next', '新回合'));
     await wait(() => expect(database.listDeliveries()).toHaveLength(1));
     expect(database.listEvents()).toHaveLength(2);
-    expect(database.listDeliveries()[0]?.channel).toBe('test-channel');
+    expect(database.listDeliveries()[0]?.channel).toBe('apprise-webhook');
   });
 
   it('changes the baseline on rule edits and re-enabling without emitting past turns', async () => {

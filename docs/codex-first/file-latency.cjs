@@ -23,7 +23,7 @@ async function run(files, active = 1) {
   const config = {
     dataRoot: root, dbPath: join(root, 'monitor.db'), userSettingsPath: join(root, 'settings.json'),
     codexSessionsPath: sessions, claudeDesktopTranscriptsPath: join(root, 'claude'),
-    qoderSessionsPath: join(root, 'qoder'), codexBackfillMinutes: 120, answerCaptureGraceMs: 1500,
+    qoderSessionsPath: join(root, 'qoder'), answerCaptureGraceMs: 1500,
   };
   for (let i = 0; i < files; i++) {
     const path = join(sessions, '2026', '01', String(i % 28 + 1));

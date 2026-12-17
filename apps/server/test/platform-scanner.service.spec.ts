@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,7 @@ vi.mock('node:fs/promises', async (original) => {
   return {
     ...fs,
     readdir: (path: string) => fs.readdir(localPath(path)),
+    realpath: (path: string) => fs.realpath(localPath(path)),
     stat: (path: string) => fs.stat(localPath(path)),
     access: (path: string, mode: number) => fs.access(localPath(path), mode),
   };
@@ -63,7 +64,7 @@ beforeEach(() => {
   vi.stubEnv('PATH', '/opt/CLI tools');
   vi.stubEnv('LOCALAPPDATA', join(host.home, 'Local'));
   vi.stubEnv('APPDATA', join(host.home, 'Roaming'));
-  for (const key of ['NVM_DIR', 'AIMONITOR_SCAN_SCOPE', 'CONTAINER', 'DOCKER_CONTAINER',
+  for (const key of ['NVM_DIR', 'FNM_DIR', 'XDG_DATA_HOME', 'AIMONITOR_SCAN_SCOPE', 'CONTAINER', 'DOCKER_CONTAINER',
     'AIMONITOR_QODER_LOGS_PATH', 'AIMONITOR_HERMES_STATE_PATH', 'AIMONITOR_HERMES_SESSIONS_PATH',
     'AIMONITOR_HERMES_DESKTOP_LOG_PATH']) vi.stubEnv(key, undefined);
 });
@@ -227,6 +228,42 @@ describe('PlatformScannerService', () => {
     const result = await new PlatformScannerService({} as never).scan();
     expect(result.platforms['codex-cli']).toMatchObject({ detected: true, running: true, cliAvailable: true });
     expect(result.platforms['codex-desktop']?.detected).toBe(false);
+  });
+
+  it('finds the fnm default alias from Finder without scanning other aliases or starting a shell', async () => {
+    vi.stubEnv('PATH', '/usr/bin:/bin:/usr/sbin:/sbin');
+    const fnm = join(host.home, '.local/share/fnm');
+    const installation = join(fnm, 'node-versions/v24.0.0/installation');
+    install(join(installation, 'bin/codex'));
+    install(join(fnm, 'aliases/project/bin/claude'));
+    const scanner = new PlatformScannerService({} as never);
+    expect((await scanner.scan()).platforms['codex-cli']?.detected).toBe(false);
+    symlinkSync(installation, join(fnm, 'aliases/default'), 'junction');
+    const result = await scanner.scan();
+    expect(result.platforms['codex-cli']).toMatchObject({ detected: true, cliAvailable: true, running: false });
+    expect(result.platforms['codex-desktop']?.detected).toBe(false);
+    expect(result.platforms['claude-cli']?.detected).toBe(false);
+    expect(host.run.mock.calls.map(([file]) => file)).toEqual(['/bin/ps', '/bin/ps']);
+  });
+
+  it('checks absolute fnm overrides and rejects bundled binaries behind links', async () => {
+    const root = join(host.home, 'Custom fnm');
+    vi.stubEnv('FNM_DIR', root);
+    vi.stubEnv('XDG_DATA_HOME', 'relative');
+    expect(await discovery.cliDirectories()).not.toContain(join('relative', 'fnm/aliases/default/bin'));
+    const alias = join(root, 'aliases/default');
+    const app = join(host.home, 'My Apps/Codex.app/Contents/Resources');
+    install(join(app, 'codex'));
+    mkdirSync(alias, { recursive: true });
+    symlinkSync(app, join(alias, 'bin'), 'junction');
+    mkdirSync(join(host.home, '.codex'));
+    symlinkSync(app, join(host.home, '.codex/bin'), 'junction');
+    host.output = join(app, 'codex');
+    const scanner = new PlatformScannerService({} as never);
+    expect((await scanner.scan()).platforms['codex-cli']).toMatchObject({ detected: false, cliAvailable: false });
+    rmSync(join(alias, 'bin'));
+    install(join(alias, 'bin/codex'));
+    expect((await scanner.scan()).platforms['codex-cli']).toMatchObject({ detected: true, running: false });
   });
 
   it('checks common GUI-excluded CLI locations without launching a CLI or accepting a directory', async () => {

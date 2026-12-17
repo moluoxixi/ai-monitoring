@@ -34,7 +34,7 @@ class Stream {
   close = vi.fn()
   constructor(readonly url: string) { Stream.current = this }
 }
-const event = (id: number, client = 'codex-cli') => ({ id, client } as MonitorEvent)
+const event = (id: number, client = 'codex-cli') => ({ id, client, live: true } as MonitorEvent)
 const start = () => {
   const monitor = useMonitor()
   hooks.mount.mock.calls[0]![0]()
@@ -54,6 +54,36 @@ describe('monitor refresh signals', () => {
     vi.resetAllMocks()
     vi.unstubAllGlobals()
     vi.useRealTimers()
+  })
+
+  it('rechecks reconnecting accounts without blocking actions and stops when ready', async () => {
+    const qq = { id: 'openclaw-qq', bindingMode: 'qr', bound: true, reconnecting: true, connected: false } as ChannelStatus
+    hooks.extensions.mockResolvedValue({ visibleExtensions: [], channels: [qq] })
+    hooks.refreshChannels.mockResolvedValueOnce([{ ...qq, connected: true, reconnecting: false }])
+    const monitor = start()
+    await vi.advanceTimersByTimeAsync(3_499)
+    expect(hooks.refreshChannels).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(hooks.refreshChannels).toHaveBeenCalledWith(false)
+    expect(monitor.checkingChannels.value).toBe(false)
+    expect(monitor.channels.value[0]?.connected).toBe(true)
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(hooks.refreshChannels).toHaveBeenCalledOnce()
+    stop()
+  })
+
+  it('never alerts on history first seen after a refresh or a resurfacing older ID', async () => {
+    const monitor = start()
+    await vi.advanceTimersByTimeAsync(0)
+    hooks.events.mockResolvedValue([{ ...event(8), live: false }, event(1)])
+    await monitor.refresh()
+    expect(hooks.notify).not.toHaveBeenCalled()
+    hooks.events.mockResolvedValue([event(10), event(7)])
+    await monitor.refresh()
+    await monitor.refresh()
+    expect(hooks.notify).toHaveBeenCalledOnce()
+    expect(hooks.notify).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }))
+    stop()
   })
 
   it('refreshes startup discovery without an event or a second full snapshot', async () => {

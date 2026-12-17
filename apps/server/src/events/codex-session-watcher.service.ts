@@ -26,9 +26,6 @@ const READ_CHUNK = 256 * 1024;
 // Inline tool output can be tens of MiB. Drop an oversized record through LF
 // without treating a suffix of its payload as a new JSONL record.
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
-// Filesystems can round mtime down. Only use it to skip clearly cold files.
-// The terminal timestamp still has to pass the exact cutoff in syncFile.
-const MTIME_TOLERANCE_MS = 2_000;
 
 interface Cursor extends FileState {
   observedSize?: number;
@@ -43,17 +40,16 @@ interface Baseline {
   size: number;
   mtimeMs: number;
   ctimeMs: number;
-  skip: boolean;
 }
 
 const fileIdentity = (stats: Stats): string => `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
 
-const snapshot = (stats: Stats, skip: boolean): Baseline => ({
-  identity: fileIdentity(stats), size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, skip,
+const snapshot = (stats: Stats): Baseline => ({
+  identity: fileIdentity(stats), size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs,
 });
 
 const unchangedHistory = (baseline: Baseline | undefined, stats: Stats, identity = fileIdentity(stats)): boolean =>
-  Boolean(baseline?.skip && baseline.identity === identity && baseline.size === stats.size
+  Boolean(baseline && baseline.identity === identity && baseline.size === stats.size
     && baseline.mtimeMs === stats.mtimeMs && baseline.ctimeMs === stats.ctimeMs);
 
 const filesystemErrorCode = (error: unknown): string => {
@@ -81,7 +77,8 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
   private fallback = false;
   private closing = Promise.resolve();
   private discoveryTimer?: NodeJS.Timeout;
-  private readonly cutoff: number;
+  private cutoff = Date.now();
+  private readonly desktopStartedAt?: number;
 
   constructor(
     config: AppConfigService,
@@ -90,44 +87,52 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
     @Optional() sources?: SessionSourcesService,
     @Optional() private readonly database?: DatabaseService,
   ) {
+    this.desktopStartedAt = config.desktopStartedAt;
     this.source = new BuiltinSessionSource('codex', config.codexSessionsPath, sources);
-    this.cutoff = Date.now() - config.codexBackfillMinutes * 60_000;
   }
 
   onModuleInit(): void {
     this.source.bind((changed) => {
       this.stop();
       if (!this.source.enabled) return;
-      this.start(changed);
+      // Only initial desktop startup includes time spent in plugin setup.
+      // A rule change or re-enable always starts from its own boundary.
+      this.cutoff = changed ? Date.now() : (this.desktopStartedAt ?? Date.now());
+      this.captureBaseline();
+      this.start();
       this.discoveryTimer = setInterval(() => {
-        if (!this.watcher) this.start(false);
+        if (!this.watcher) this.start();
         else this.discoverFiles(128);
       }, 2_000);
     });
   }
 
-  private start(changed: boolean): void {
+  // Freeze sizes before returning from init/save. An async 'add' can already
+  // include a live append and must never move this boundary forward. No file
+  // contents are needed until a session changes.
+  private captureBaseline(): void {
+    for (const path of this.paths(this.source.root)) {
+      if (!path) continue;
+      try {
+        const stats = statSync(path);
+        // An external writer can finish during a large initial walk. Inspect
+        // these files using their individual record times instead of EOF.
+        const modified = Math.floor(stats.mtimeMs);
+        if (modified > this.cutoff && modified <= Date.now() && Math.floor(stats.ctimeMs) > this.cutoff) continue;
+        this.baselines.set(path, snapshot(stats));
+      } catch (error) {
+        this.warnDiscoveryFailure('inspect file', error);
+      }
+    }
+  }
+
+  private start(): void {
     const { root, generation } = this.source;
     if (!existsSync(root)) {
       this.source.report({ diagnostic: '等待会话目录' });
       return;
     }
-    // A live edit freezes byte boundaries before returning from save. Incomplete
-    // records crossing that boundary belong to the live stream.
-    const cutoff = Math.max(this.cutoff, this.source.baselineAt ?? 0);
-    if (changed) {
-      for (const path of this.paths(root)) {
-        if (!path) continue;
-        try {
-          const stats = statSync(path);
-          this.baselines.set(path, snapshot(stats, true));
-        } catch (error) {
-          this.warnDiscoveryFailure('inspect file', error);
-        }
-      }
-    }
     this.source.report({ files: this.baselines.size, diagnostic: '' });
-    let ready = false;
     const polling = this.fallback || /^(true|1)$/i.test(process.env.CHOKIDAR_USEPOLLING || '');
     const watcher = polling ? watch(root, {
       usePolling: true, interval: this.fallback ? 1000 : 100,
@@ -138,15 +143,8 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
       ignored: (path, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile() && !this.source.accepts(path))),
     }) : new CodexDirectoryWatcher(root, this.source.recursive, path => this.source.accepts(path));
     this.watcher = watcher;
-    watcher.on('ready', () => { ready = true; });
     watcher.on('add', (path: string, stats?: Stats) => {
       if (generation !== this.source.generation || !stats?.isFile() || !this.source.accepts(path)) return;
-      // Reuse the initial enumeration. Only a live rule switch needs a
-      // synchronous snapshot so appends immediately after save remain visible.
-      if (!ready && !changed && !this.files.has(path)) {
-        this.baselines.set(path, snapshot(stats, stats.mtimeMs < cutoff - MTIME_TOLERANCE_MS));
-        this.reportFiles();
-      }
       const baseline = this.baselines.get(path);
       // Cold histories need no reads until resumed. The frozen boundary still
       // lets us restore context and recognize a split line on the next append.
@@ -177,7 +175,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
         this.fallback = true;
         void watcher.close();
         this.watcher = null;
-        this.start(false);
+        this.start();
       }
       this.source.report({ diagnostic: '监听异常，正在补查文件' });
     });
@@ -226,7 +224,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
     }, 65));
   }
 
-  async syncFile(path: string, createDeliveries = true, readLimit?: number): Promise<void> {
+  async syncFile(path: string, live = true, readLimit?: number): Promise<void> {
     if (!this.source.accepts(path)) return;
     const { generation, root } = this.source;
     const file = await openSessionFile(root, path);
@@ -251,7 +249,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
       }
       if (generation !== this.source.generation) return;
       const state: Cursor = !reset && previous
-        ? { ...previous, ownedTurnIds: new Set(previous.ownedTurnIds) }
+        ? { ...previous, ownedTurnIds: new Set(previous.ownedTurnIds), ignoredTurnIds: new Set(previous.ignoredTurnIds) }
         : emptyFileState(identity, 0);
       if (!reset && head && head.length > (state.headLength ?? 0)) {
         state.head = digest(head);
@@ -268,9 +266,9 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
         }
       }
       let checkpoint: { offset: number; digest: string } | undefined;
-      const startupEnd = baseline && baseline.identity === identity && baseline.size <= size ? baseline.size : 0;
-      const skipThrough = baseline?.skip ? startupEnd : 0;
-      const cutoff = Math.max(this.cutoff, this.source.baselineAt ?? 0);
+      const original = baseline?.identity === identity && baseline.size <= size;
+      const skipThrough = original ? baseline.size : 0;
+      const observed = original || (!reset && previous !== undefined);
       const parts: Buffer[] = [];
       // An oversized unfinished line has no useful payload left. Retain the
       // committed LF boundary separately and resume searching for its newline.
@@ -310,21 +308,29 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
           if (!line.length) continue;
           const row = sessionRecord(line.toString('utf8'));
           const parsed = applyCodexSessionLine(row, state);
-          if (state.offset <= skipThrough) continue;
+          // Restoring a SQLite cursor restores parsing context only. Records
+          // written while stopped never enter ingestion or suppress failures.
+          // An unknown file can also be a copy or a delayed discovery. Require
+          // a live timestamp unless an append was actually observed.
+          const stale = parsed.timestampMs !== null ? parsed.timestampMs < this.cutoff : !observed;
+          if (!live || state.offset <= skipThrough || stale) {
+            // A duplicate terminal can be appended with a rewritten timestamp.
+            const turn = parsed.event?.metadata.turn_id;
+            if (typeof turn === 'string') state.ignoredTurnIds.add(turn);
+            continue;
+          }
           if (parsed.suppressProvisional && parsed.sessionId) {
             this.ingestion.suppressProvisionalFailures?.(parsed.client, parsed.sessionId);
           }
           if (!parsed.event) continue;
-          if (reset && (!baseline || state.offset <= startupEnd) && parsed.timestampMs !== null && parsed.timestampMs < cutoff) continue;
-          if (this.source.baselineAt && state.offset <= startupEnd && parsed.timestampMs === null) continue;
           if (parsed.event.status === 'completed' && !this.source.matches(row)) continue;
-          const channels = createDeliveries && this.source.notify ? this.channels.deliveryChannels() : [];
+          const channels = this.source.notify ? this.channels.deliveryChannels() : [];
           if (parsed.answerSource) this.ingestion.ingest(parsed.event, channels, parsed.answerSource);
           else this.ingestion.ingest(parsed.event, channels);
           this.source.report({ lastMatchAt: new Date().toISOString() });
           // A restart can safely rebuild this boundary from the owner alone.
           // Never advance past an open turn or commit a position before ingest.
-          if (this.database && !state.startedTurnId && !state.startedAt && !state.ownedTurnIds.size
+          if (this.database && !state.internalTurn && !state.startedTurnId && !state.startedAt && !state.ownedTurnIds.size
             && !state.activeOwnedTurnId && !state.taskSummary && !state.answerSource) {
             checkpoint = { offset: state.offset, digest: this.fingerprint(state, tailAt(start)) };
           }
@@ -440,7 +446,7 @@ export class CodexSessionWatcherService implements OnModuleInit, OnModuleDestroy
     try {
       const size = this.fileSize(path);
       const baseline = this.baselines.get(path);
-      if (this.files.get(path)?.observedSize === size || (baseline?.skip && baseline.size === size)) return;
+      if (this.files.get(path)?.observedSize === size || baseline?.size === size) return;
       this.enqueue(path, true);
     } catch (error) {
       this.warnDiscoveryFailure('inspect file', error);

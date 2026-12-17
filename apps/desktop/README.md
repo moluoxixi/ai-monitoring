@@ -3,10 +3,22 @@
 The desktop client is a small Tauri 2 shell around the existing NestJS service.
 It does not duplicate monitoring logic in Rust:
 
-1. Tauri reuses a healthy monitor on `127.0.0.1:8787` or starts the Node sidecar on that fixed hook port.
-2. The sidecar receives an isolated resource root and a writable user-data root.
-3. Tauri waits for `/api/health`, then navigates the window to the sidecar.
-4. On exit it terminates only the Node process started by this app.
+1. A bundled startup page shows the current step and elapsed time while Tauri checks for a healthy monitor on `127.0.0.1:8787`.
+2. If no monitor is available, Tauri prepares the plugins in writable user data, resolves Gateway credentials and starts the Gateway and Node monitor.
+3. The window opens the dashboard as soon as the monitor passes `/api/health`. The server checks Gateway RPC readiness separately.
+4. Quitting stops the processes started by this app, including any plugin setup commands still running. A reused monitor stays running.
+
+Plugin preparation can take up to three minutes. Once the monitor starts, it
+has 20 seconds to pass the health check. The startup page offers a retry on
+failure. See `desktop-startup.log` in the application data directory for the
+last completed step. On macOS the directory is
+`~/Library/Application Support/com.ai-monitor.desktop`. On Windows it is
+`%APPDATA%\com.ai-monitor.desktop`.
+
+On macOS, Finder launches the app with a minimal PATH. Platform discovery
+checks fnm's default alias, including `~/.local/share/fnm/aliases/default/bin`,
+without loading a shell profile or running the CLI. Commands linked into a
+Desktop app bundle do not count as standalone CLI installations.
 
 ## Tray and desktop behavior
 
@@ -110,7 +122,9 @@ directories remain in their normal user locations. The default bundle includes
 OpenClaw `2026.7.1-2`, Tencent QQ plugin `2.0.1` and Weixin plugin `2.4.6`.
 The first launch copies a relocatable plugin template into writable user data.
 Subsequent launches retain account state and repair managed plugin paths when
-the installation moves. Only a healthy monitor can be reused. The managed
+the installation moves. A different macOS AppTranslocation mount alone does
+not require another plugin setup. Moving the state directory, changing the
+reply configuration or upgrading a plugin triggers a fresh check. The managed
 Gateway binds to `127.0.0.1:18789` and refuses an occupied port.
 Set `AIMONITOR_OPENCLAW_GATEWAY_PORT` to choose another port.
 The Gateway, health probe and CLI share a launch credential. It is generated

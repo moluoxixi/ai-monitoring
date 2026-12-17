@@ -100,12 +100,12 @@ describe('custom file extension registration', () => {
     const { cards, database, ingestion, create } = createFixture();
     const { id } = create('events.jsonl', true);
     cards.savePreferences({ visibleExtensions: [] });
-    const [old] = ingestion.ingest(event(id), ['pushplus']);
+    const [old] = ingestion.ingest(event(id), ['apprise-webhook']);
     cards.savePreferences({ visibleExtensions: [id] });
-    expect(ingestion.ingest(event(id), ['pushplus'], '更新内容')).toEqual([old, false]);
+    expect(ingestion.ingest(event(id), ['apprise-webhook'], '更新内容')).toEqual([old, false]);
     expect(database.getEvent(old, true)?.answer_text).toBe('更新内容');
     expect(database.getDeliveriesForEvent(old)).toEqual([]);
-    const [next] = ingestion.ingest(event(id, 'new'), ['pushplus']);
+    const [next] = ingestion.ingest(event(id, 'new'), ['apprise-webhook']);
     expect(database.getDeliveriesForEvent(next)).toHaveLength(1);
   });
 
@@ -123,7 +123,7 @@ describe('custom file extension registration', () => {
     const [id] = ingestion.ingest({
       ...event('codex-cli'), source: 'codex-session', source_event_id: 'session:turn:completed', kind: 'task_complete',
       metadata: { thread_id: 'session', turn_id: 'turn' },
-    }, ['pushplus']);
+    }, ['apprise-webhook']);
     expect(settings.snapshot().monitorVerification['codex-cli']?.verificationSource).toBe('codex-session');
     expect(database.getDeliveriesForEvent(id)).toHaveLength(1);
   });

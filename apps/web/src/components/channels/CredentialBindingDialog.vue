@@ -18,7 +18,6 @@ const emit = defineEmits<{
   failed: [message: string]
 }>()
 
-const credential = ref('')
 const values = reactive<Record<string, string>>({})
 const saving = ref(false)
 const title = computed(() => `绑定${props.label}`)
@@ -33,20 +32,15 @@ const close = () => {
 const missingField = (): ChannelFormField | undefined => fields.value.find((item) => item.required && !values[item.key]?.trim())
 
 const submit = async () => {
-  if (saving.value) return
+  if (saving.value || !fields.value.length) return
   const missing = missingField()
   if (missing) {
     ElMessage.warning(`请输入${missing.label}`)
     return
   }
-  if (!fields.value.length && !credential.value.trim()) {
-    ElMessage.warning('请输入 Token')
-    return
-  }
   saving.value = true
   try {
-    const payload = fields.value.length ? { ...values } : credential.value
-    const result = await monitorApi.bindCredential(props.channel, payload)
+    const result = await monitorApi.bindCredential(props.channel, { ...values })
     if (!result.bound) throw new Error(result.message || '绑定失败')
     emit('bound')
     emit('close')
@@ -84,16 +78,6 @@ const submit = async () => {
           />
         </el-form-item>
       </el-form>
-      <el-input
-        v-else
-        v-model="credential"
-        type="password"
-        show-password
-        clearable
-        autocomplete="new-password"
-        :placeholder="`粘贴${label} Token`"
-        @keyup.enter="submit"
-      />
       <el-link v-if="helpUrl" :href="helpUrl" target="_blank" :icon="Link" type="primary">打开配置说明</el-link>
     </div>
     <template #footer>

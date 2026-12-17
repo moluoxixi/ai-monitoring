@@ -1,6 +1,6 @@
 import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync,
-  readdirSync, realpathSync, rmSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -62,13 +62,26 @@ const readMarker = () => {
 
 const expected = {
   stateRoot,
-  resourceRoot,
   configPath,
   openclaw: openClawVersion,
   qqbot: qqPluginVersion,
   weixin: weixinPluginVersion,
   replies: replyPluginVersion,
   replyConfig,
+}
+
+// Keep the latest location for path repairs, but don't invalidate a verified
+// install just because macOS mounted it at a new AppTranslocation path.
+const writeMarker = () => {
+  const temp = `${markerPath}.${process.pid}.tmp`
+  writeFileSync(temp, `${JSON.stringify({ ...expected, resourceRoot }, null, 2)}\n`, {
+    encoding: 'utf8', mode: 0o600, flag: 'wx',
+  })
+  try {
+    renameSync(temp, markerPath)
+  } finally {
+    rmSync(temp, { force: true })
+  }
 }
 
 if (existsSync(templateRoot)) {
@@ -85,9 +98,14 @@ if (existsSync(templateRoot)) {
 mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
 copyTemplate()
 const current = readMarker()
-const relocated = relocateOpenClawState(stateRoot, resourceRoot, current?.stateRoot)
+const relocated = relocateOpenClawState(stateRoot, resourceRoot, current, {
+  'openclaw-qqbot': qqPluginVersion,
+  'openclaw-weixin': weixinPluginVersion,
+  'ai-monitor-replies': replyPluginVersion,
+})
 const matches = current && Object.entries(expected).every(([key, value]) => current[key] === value)
-if (matches && relocated && !relocated.changed) {
+if (matches && relocated?.reusable && existsSync(configPath)) {
+  if (current.resourceRoot !== resourceRoot) writeMarker()
   process.stdout.write(`OpenClaw state is ready at ${stateRoot}\n`)
   process.exit(0)
 }
@@ -123,5 +141,5 @@ try {
 } finally {
   preserveInstallMetadata(stateRoot, relocated?.records)
 }
-writeFileSync(markerPath, `${JSON.stringify(expected, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+writeMarker()
 process.stdout.write(`OpenClaw plugins are ready at ${stateRoot}\n`)

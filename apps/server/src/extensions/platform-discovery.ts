@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, readdir, stat } from 'node:fs/promises';
+import { access, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, win32 } from 'node:path';
 import { recordValue } from '../utils/event-record';
@@ -68,6 +68,17 @@ export async function executable(path: string): Promise<boolean> {
   }
 }
 
+const bundledCommand = (path: string): boolean =>
+  /(\.app\/contents(?:\/|$)|\/windowsapps\/openai\.codex_)/.test(normalizePath(path));
+
+// A link on PATH (or in a version manager) can point into a Desktop bundle.
+// Require independent CLI evidence even when the user renamed the link.
+export async function standaloneExecutable(path: string): Promise<boolean> {
+  if (bundledCommand(path) || !await executable(path)) return false;
+  const target = await realpath(path).catch(() => undefined);
+  return !!target && !bundledCommand(target);
+}
+
 // A GUI-launched relay does not inherit the login shell's PATH. Check fixed
 // install locations as well, without sourcing a profile or executing any CLI.
 export async function cliDirectories(): Promise<string[]> {
@@ -75,7 +86,7 @@ export async function cliDirectories(): Promise<string[]> {
   const mac = process.platform === 'darwin';
   const directories = new Set((process.env.PATH ?? '').split(mac ? ':' : ';')
     .map(path => path.replace(/^"|"$/g, ''))
-    .filter(path => isAbsolute(path) && !/(\.app\/contents\/|\/windowsapps\/openai\.codex_)/.test(normalizePath(path))));
+    .filter(path => isAbsolute(path) && !bundledCommand(path)));
   for (const suffix of ['.local/bin', 'bin', '.npm-global/bin', '.volta/bin', '.bun/bin', '.local/share/pnpm']) {
     directories.add(join(home, suffix));
   }
@@ -83,6 +94,17 @@ export async function cliDirectories(): Promise<string[]> {
     directories.add('/opt/homebrew/bin');
     directories.add('/usr/local/bin');
     directories.add(join(home, 'Library/pnpm'));
+    // fnm's default alias is stable across shells. Never traverse aliases,
+    // multishells or inactive installations looking for additional commands.
+    const fnmRoots = [
+      process.env.FNM_DIR,
+      process.env.XDG_DATA_HOME && join(process.env.XDG_DATA_HOME, 'fnm'),
+      join(home, '.local/share/fnm'),
+      join(home, 'Library/Application Support/fnm'),
+    ];
+    for (const root of fnmRoots) {
+      if (root && isAbsolute(root)) directories.add(join(root, 'aliases/default/bin'));
+    }
     const versions = join(process.env.NVM_DIR || join(home, '.nvm'), 'versions/node');
     const names = await readdir(versions).catch(() => []);
     for (const name of names.filter(name => /^v\d+\.\d+\.\d+$/.test(name)).slice(-20)) {
@@ -101,7 +123,7 @@ export async function findCommand(commands: string[], directories: string[]): Pr
     for (const command of commands) {
       for (const suffix of suffixes) {
         const path = join(directory, command + suffix);
-        if (await executable(path)) return normalizePath(path);
+        if (await standaloneExecutable(path)) return normalizePath(path);
       }
     }
   }

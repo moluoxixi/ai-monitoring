@@ -13,11 +13,11 @@ import type {
   ChannelProvider,
   ChannelStatus,
 } from './channel-provider';
-import { DeliveryOutcomeUnknownError } from './channel-provider';
+import { DeliveryOutcomeUnknownError, GatewayNotReadyError } from './channel-provider';
 import { ProcessExecutionError, ProcessRunnerService } from './process-runner.service';
 
-export const OPENCLAW_QQ = 'openclaw-qq';
-export const OPENCLAW_WEIXIN = 'openclaw-weixin';
+import { OPENCLAW_QQ, OPENCLAW_WEIXIN } from './supported-channels';
+export { OPENCLAW_QQ, OPENCLAW_WEIXIN };
 
 interface Binding {
   provider: string;
@@ -477,6 +477,7 @@ export class OpenClawProvider implements ChannelProvider {
       const reason = payload.gatewayAuthUnavailable ? 'OpenClaw 网关鉴权不可用' : '无法连接 OpenClaw 网关';
       return {
         ...status,
+        reconnecting: !payload.gatewayAuthUnavailable,
         error: !weixin,
         message: weixin ? `${reason}，可尝试使用本地微信会话直发` : `本地绑定已保存，${reason}，请检查网关和鉴权配置`,
       };
@@ -493,6 +494,7 @@ export class OpenClawProvider implements ChannelProvider {
       if (directProblem) return { ...status, error: true, message: directProblem };
       return {
         ...status,
+        reconnecting: true,
         error: !weixin,
         message: weixin ? '网关未报告该微信账号，可尝试使用本地会话直发' : '网关未报告已绑定的 QQ 账号，请检查插件和账号配置',
       };
@@ -502,12 +504,17 @@ export class OpenClawProvider implements ChannelProvider {
     }
     // QQ exposes connected, while the Weixin long-poller reports running.
     const healthy = !snapshot.healthState || snapshot.healthState === 'healthy';
-    const connected = healthy && !snapshot.lastError && snapshot.running !== false && (snapshot.connected === true
+    // QQ's onReady sets connected and lastConnectedAt but retains the previous
+    // socket error. A healthy account can otherwise stay blocked indefinitely.
+    const restoredQq = !weixin && snapshot.connected === true && snapshot.running === true
+      && typeof snapshot.lastConnectedAt === 'number' && snapshot.lastConnectedAt > 0;
+    const connected = healthy && (!snapshot.lastError || restoredQq) && snapshot.running !== false && (snapshot.connected === true
       || (weixin && snapshot.connected === undefined && snapshot.running === true));
     if (directProblem) return { ...status, connected, error: true, message: directProblem };
     if (!connected) {
       return {
         ...status,
+        reconnecting: true,
         error: true,
         message: weixin ? '微信收信连接异常，可尝试使用本地会话直发' : '已保存 QQ 绑定，网关尚未确认连接，请检查机器人状态',
       };
@@ -551,7 +558,9 @@ export class OpenClawProvider implements ChannelProvider {
       const created = await this.runJson([
         'cron', 'add',
         '--name', `ai-monitor-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        '--at', '+24h',
+        // Force-run only. A lost add response or failed cleanup must never
+        // leave a scheduled announcement that can fire on a later launch.
+        '--disabled', '--at', '+24h',
         '--keep-after-run',
         '--command-argv', JSON.stringify([process.execPath, this.emitterPath, this.outboundDir, messagePath]),
         '--command-cwd', this.config.projectRoot,
@@ -562,7 +571,13 @@ export class OpenClawProvider implements ChannelProvider {
         '--to', binding.target,
         '--account', binding.account_id,
         '--json',
-      ], 45_000, [binding.target, binding.account_id]);
+      ], 45_000, [binding.target, binding.account_id]).catch((error: unknown) => {
+        if (process.env.AIMONITOR_MANAGED_GATEWAY === '1' && error instanceof ProcessExecutionError
+          && (error.interrupted || /gateway (?:closed|unavailable|not reachable|timeout)|ECONNREFUSED|ECONNRESET|1006|timed out/i.test(error.message))) {
+          throw new GatewayNotReadyError('QQ 网关连接中，等待就绪后投递');
+        }
+        throw error;
+      });
       const id = created.id ?? created.jobId ?? created.job_id ?? this.objectValue(created.job).id;
       if (created.created === false || typeof id !== 'string' || !/^[\w-]+$/.test(id)) {
         throw new Error('OpenClaw did not return a notification job id');
@@ -642,6 +657,7 @@ export class OpenClawProvider implements ChannelProvider {
     const env = { ...process.env };
     delete env.AIMONITOR_REPLY_TOKEN;
     delete env.AIMONITOR_INGEST_TOKEN;
+    delete env.AIMONITOR_APPRISE_URLS;
     if (!env.OPENCLAW_GATEWAY_TOKEN && !env.OPENCLAW_GATEWAY_PASSWORD
       && !env.OPENCLAW_CONFIG_PATH && env.AIMONITOR_MANAGED_GATEWAY !== '1') {
       const token = await this.gatewayToken();

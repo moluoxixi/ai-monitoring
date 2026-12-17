@@ -78,8 +78,8 @@ const bindChannel = async (id: string) => {
   saving.value = true
   try {
     const start = await monitorApi.startBinding(channel.id)
-    if (start.mode === 'credential') credential.value = { channel, start }
-    else ElMessage.warning(start.message)
+    if (start.mode === 'credential' && start.form?.fields.length) credential.value = { channel, start }
+    else ElMessage.warning('通道配置表单不可用，请刷新后重试')
   } catch (reason) {
     ElMessage.error(reason instanceof Error ? reason.message : '无法启动绑定')
   } finally {

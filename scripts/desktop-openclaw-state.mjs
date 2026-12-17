@@ -50,7 +50,7 @@ function editLedger(stateRoot, edit, building = false) {
     }
     db.exec('COMMIT')
     if (building) db.exec('VACUUM')
-    return { changed: before !== after, records }
+    return records
   } finally {
     db.close()
   }
@@ -69,7 +69,7 @@ function relativeInstallPath(raw, stateRoot, previousRoot) {
   return path.match(/(?:^|\/)openclaw-state-template\/(.+)$/)?.[1]
 }
 
-function updatePeerLink(stateRoot, installPath, resourceRoot, building) {
+function updatePeerLink(stateRoot, installPath, resourceRoot, building, moved) {
   // The npm installer creates an absolute peer link inside each channel.
   // Leave real dependency directories intact (some packagers flatten links).
   const modules = join(installPath, 'node_modules')
@@ -80,17 +80,21 @@ function updatePeerLink(stateRoot, installPath, resourceRoot, building) {
   assertInside(stateRoot, modules)
   const info = lstatSync(link, { throwIfNoEntry: false })
   if (info) {
-    if (!info.isSymbolicLink() || (!building && existsSync(link) && realpathSync(link) === realpathSync(target))) return
+    // The old mount can still resolve to the same files during relocation,
+    // then disappear later. Bind the link to this launch's actual path.
+    if (!info.isSymbolicLink() || (!building && !moved && existsSync(link) && realpathSync(link) === realpathSync(target))) return
     unlinkSync(link)
   }
   if (!building) symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
 }
 
-function rebase({ stateRoot, resourceRoot, previousRoot, building = false }) {
-  return editLedger(stateRoot, records => {
+function rebase({ stateRoot, resourceRoot, previous, versions, building = false }) {
+  let reusable = typeof previous?.resourceRoot === 'string' && isAbsolute(previous.resourceRoot)
+  const moved = reusable && previous.resourceRoot !== resourceRoot
+  const ledger = editLedger(stateRoot, records => {
     for (const [id, name] of Object.entries(managed)) {
       const record = records[id]
-      const part = relativeInstallPath(record?.installPath, stateRoot, previousRoot)
+      const part = relativeInstallPath(record?.installPath, stateRoot, previous?.stateRoot)
       const reply = id === 'ai-monitor-replies'
       const npmName = part?.match(/^npm\/(?:projects\/[\w-]+\/)?node_modules\/(.+)$/)?.[1]
       const owned = reply
@@ -98,24 +102,36 @@ function rebase({ stateRoot, resourceRoot, previousRoot, building = false }) {
         : record?.source === 'npm' && npmName === name && (!record.resolvedName || record.resolvedName === name)
       if (!owned) {
         if (building) throw new Error(`Unexpected OpenClaw template install path for ${id}`)
+        reusable = false
         continue
       }
       const installPath = join(stateRoot, part)
-      if (!building && !existsSync(installPath)) continue
+      if (!building && !existsSync(installPath)) {
+        reusable = false
+        continue
+      }
       assertInside(stateRoot, installPath)
       const pkg = JSON.parse(readFileSync(join(installPath, 'package.json'), 'utf8'))
       if (pkg.name !== name) throw new Error(`Refusing to relocate unowned OpenClaw plugin: ${id}`)
+      // A moved .app only changes peer links and the reply plugin's source.
+      // Moving or restoring the installed packages themselves requires a full
+      // refresh. Check all of them even when the startup marker matches.
+      if (record.installPath !== installPath || pkg.version !== versions?.[id]
+        || (record.version && record.version !== pkg.version)) reusable = false
       if (reply) {
         const source = typeof record.sourcePath === 'string' ? record.sourcePath.replaceAll('\\', '/') : ''
+        if (reusable && record.sourcePath !== join(previous.resourceRoot, replySource)
+          && record.sourcePath !== join(resourceRoot, replySource)) reusable = false
         if (building || record.installPath !== installPath || !source || source.endsWith('/' + replySource)) {
           record.sourcePath = building ? replySource : join(resourceRoot, replySource)
         }
       } else {
-        updatePeerLink(stateRoot, installPath, resourceRoot, building)
+        updatePeerLink(stateRoot, installPath, resourceRoot, building, moved)
       }
       record.installPath = building ? `openclaw-state-template/${part}` : installPath
     }
   }, building)
+  if (ledger) return { records: ledger, reusable }
 }
 
 export function prepareOpenClawTemplate(stateRoot, resourceRoot) {
@@ -123,8 +139,8 @@ export function prepareOpenClawTemplate(stateRoot, resourceRoot) {
   rmSync(join(stateRoot, 'logs'), { recursive: true, force: true })
 }
 
-export function relocateOpenClawState(stateRoot, resourceRoot, previousRoot) {
-  return rebase({ stateRoot, resourceRoot, previousRoot })
+export function relocateOpenClawState(stateRoot, resourceRoot, previous, versions) {
+  return rebase({ stateRoot, resourceRoot, previous, versions })
 }
 
 // OpenClaw normalizes records on refresh, dropping fields outside its current

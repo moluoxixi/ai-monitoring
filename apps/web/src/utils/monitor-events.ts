@@ -10,11 +10,13 @@ export const withDeliveries = (nextEvents: MonitorEvent[], nextDeliveries: Deliv
   }
   return nextEvents.map(event => {
     const deliveries = deliveryByEvent.get(event.id) || []
-    const deliveryState = deliveries.some(item => item.state === 'dead') ? 'dead'
+    const deliveryState = deliveries.some(item => item.state === 'unconfirmed') ? 'unconfirmed'
+      : deliveries.some(item => item.state === 'dead') ? 'dead'
       : deliveries.some(item => item.state === 'retrying') ? 'retrying'
         : deliveries.some(item => item.state === 'claimed') ? 'claimed'
         : deliveries.some(item => item.state === 'pending') ? 'pending'
-          : deliveries.length && deliveries.every(item => item.state === 'sent') ? 'sent' : 'not_configured'
+          : deliveries.some(item => item.state === 'archived') ? 'archived'
+            : deliveries.length && deliveries.every(item => item.state === 'sent') ? 'sent' : 'not_configured'
     const deliveryTime = deliveries
       .map(item => item.sent_at || item.next_attempt_at)
       .filter((value): value is string => Boolean(value))

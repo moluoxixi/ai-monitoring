@@ -2,9 +2,11 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { AppriseProvider } from './apprise.provider';
 import type { BindingStartResult, BindingWaitResult, ChannelProvider, ChannelStatus } from './channel-provider';
 import { OpenClawProvider } from './openclaw.provider';
-import { PushPlusProvider } from './pushplus.provider';
+import { GatewayNotReadyError } from './channel-provider';
+import { isSupportedChannel, OPENCLAW_QQ, SUPPORTED_CHANNEL_IDS } from './supported-channels';
 
 const PROBE_INTERVAL_MS = 30_000;
+const RECONNECT_PROBE_MS = 3_000;
 const SNAPSHOT_TTL_MS = 90_000;
 
 @Injectable()
@@ -15,39 +17,59 @@ export class ChannelsService {
 
   constructor(
     apprise: AppriseProvider,
-    pushPlus: PushPlusProvider,
     openClaw: OpenClawProvider,
   ) {
-    this.providers = [pushPlus, openClaw, apprise];
+    this.providers = [openClaw, apprise];
   }
 
   availableChannels(): string[] {
-    return this.providers.flatMap((provider) => provider.availableChannels());
+    const available = this.providers.flatMap((provider) => provider.availableChannels());
+    return SUPPORTED_CHANNEL_IDS.filter((id) => available.includes(id));
   }
 
   deliveryChannels(): string[] {
     return this.availableChannels();
   }
 
+  private probeInterval(): number {
+    return this.cache?.value.some((item) => item.reconnecting) ? RECONNECT_PROBE_MS : PROBE_INTERVAL_MS;
+  }
+
+  /** The real channels.status RPC proves both authentication and availability of
+   * the bound QQ account. Never wait for that subprocess inside a worker tick. */
+  qqReady(): boolean {
+    if (this.pending) return false;
+    if (!this.cache || performance.now() - this.cache.timestamp >= this.probeInterval()) {
+      void this.status().catch(() => undefined);
+      return false;
+    }
+    const qq = this.cache.value.find((entry) => entry.id === OPENCLAW_QQ);
+    return Boolean(qq?.bound && qq.gatewayReachable && qq.connected && qq.deliverable && !qq.error);
+  }
+
   /** Keep aggregate dashboard reads independent of a slow or unreachable Gateway. */
   async snapshot(): Promise<ChannelStatus[]> {
     const cache = this.cache;
     const age = cache ? performance.now() - cache.timestamp : Infinity;
-    if (age >= PROBE_INTERVAL_MS && !this.pending) {
+    if (age >= this.probeInterval() && !this.pending) {
       // Continue showing local bindings if a probe fails. The next read retries.
       void this.status().catch(() => undefined);
     }
     if (cache && age < SNAPSHOT_TTL_MS) return cache.value.map((item) => ({ ...item }));
-    return (await Promise.all(this.providers.map((provider) => provider.status({ localOnly: true })))).flat();
+    return this.readStatuses({ localOnly: true });
+  }
+
+  private async readStatuses(options?: { localOnly?: boolean }): Promise<ChannelStatus[]> {
+    const statuses = (await Promise.all(this.providers.map((provider) => provider.status(options)))).flat();
+    return SUPPORTED_CHANNEL_IDS.flatMap((id) => statuses.find((item) => item.id === id) ?? []);
   }
 
   async status(force = false): Promise<ChannelStatus[]> {
     if (force) this.invalidateStatus();
-    if (this.cache && performance.now() - this.cache.timestamp < PROBE_INTERVAL_MS) {
+    if (this.cache && performance.now() - this.cache.timestamp < this.probeInterval()) {
       return this.cache.value.map((item) => ({ ...item }));
     }
-    const request = this.pending ??= Promise.all(this.providers.map((provider) => provider.status()))
-      .then((results) => results.flat());
+    const request = this.pending ??= this.readStatuses();
     try {
       const value = await request;
       // A refresh or a binding change superseded this probe, including its response.
@@ -66,13 +88,17 @@ export class ChannelsService {
 
   async send(channel: string, message: string): Promise<void> {
     const provider = this.provider(channel);
-    await provider.send(channel, message);
+    try {
+      await provider.send(channel, message);
+    } catch (error) {
+      if (error instanceof GatewayNotReadyError) this.invalidateStatus();
+      throw error;
+    }
   }
 
   async startBinding(channel: string, sessionId?: string): Promise<BindingStartResult> {
     const provider = this.provider(channel);
     if (!provider.startBinding) throw new BadRequestException('notification channel does not support account binding');
-    this.invalidateStatus();
     return provider.startBinding(channel, sessionId);
   }
 
@@ -80,7 +106,7 @@ export class ChannelsService {
     const provider = this.provider(channel);
     if (!provider.waitBinding) throw new BadRequestException('notification channel does not support account binding');
     const result = await provider.waitBinding(channel, sessionId);
-    if (result.state !== 'pending' && result.state !== 'awaiting_context') this.invalidateStatus();
+    if (result.bound) this.invalidateStatus();
     return result;
   }
 
@@ -95,7 +121,6 @@ export class ChannelsService {
   async cancelBinding(channel: string, sessionId?: string): Promise<void> {
     const provider = this.provider(channel);
     if (provider.cancelBinding) await provider.cancelBinding(channel, sessionId);
-    this.invalidateStatus();
   }
 
   async unbind(channel: string): Promise<boolean> {
@@ -107,6 +132,7 @@ export class ChannelsService {
   }
 
   private provider(channel: string): ChannelProvider {
+    if (!isSupportedChannel(channel)) throw new NotFoundException('unknown notification channel');
     const provider = this.providers.find((item) => item.ids.includes(channel));
     if (!provider) throw new NotFoundException('unknown notification channel');
     return provider;

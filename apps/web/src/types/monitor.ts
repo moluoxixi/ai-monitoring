@@ -1,7 +1,8 @@
 export type EventStatus = 'completed' | 'failed' | 'interrupted' | 'tool_failed' | 'unknown' | string
-export type DeliveryState = 'pending' | 'claimed' | 'retrying' | 'sent' | 'dead' | 'not_configured' | string
+export type DeliveryState = 'pending' | 'claimed' | 'retrying' | 'sent' | 'dead' | 'archived' | 'unconfirmed' | 'not_configured' | string
 
 export interface MonitorEvent {
+  live?: boolean
   id: number
   source_event_id: string
   source: string
@@ -27,6 +28,7 @@ export interface ChannelStatus {
   connected?: boolean
   deliverable?: boolean
   gatewayReachable?: boolean
+  reconnecting?: boolean
   bindingMode: 'qr' | 'credential' | 'external' | 'none'
   message?: string
 }

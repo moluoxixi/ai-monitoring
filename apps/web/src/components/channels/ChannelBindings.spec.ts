@@ -19,6 +19,22 @@ const weixin: ChannelStatus = {
 }
 
 describe('global notification channels', () => {
+  it('filters obsolete and duplicate ids from both the form list and the binding count', async () => {
+    const channels: ChannelStatus[] = [
+      { ...qq, reconnecting: true }, weixin, weixin, { ...qq, id: 'pushplus', label: 'Legacy' },
+      { id: 'apprise-webhook', label: '通用 Webhook', bindingMode: 'credential', error: false, bound: true },
+      { id: 'apprise-wecom', label: '企业微信机器人', bindingMode: 'credential', error: false, bound: false },
+    ]
+    const html = await renderToString(createSSRApp({
+      render: () => h(ChannelBindings, { channels, checking: false, error: '', saving: false }),
+    }))
+    expect(html).toContain('已绑定 2 / 4')
+    expect(html).toContain('绑定已保存 · 等待连接')
+    expect(html).toContain('通用 Webhook')
+    expect(html).toContain('企业微信机器人')
+    expect(html).not.toMatch(/Legacy|请检查网关和鉴权配置/)
+  })
+
   it('renders local routes, unavailable gateways and unbound accounts separately', async () => {
     const html = await renderToString(createSSRApp({
       render: () => h(ChannelBindings, { channels: [qq, weixin], checking: false, error: '', saving: false }),
@@ -56,7 +72,7 @@ describe('global notification channels', () => {
 
   it('does not claim remote delivery for credentials and reports invalid local files', () => {
     expect(channelSummary({ ...weixin, error: true, message: '无法读取本地绑定' }).summary).toBe('绑定状态未知')
-    const item = { id: 'pushplus', label: 'PushPlus', bindingMode: 'credential', error: false, bound: true } as const
+    const item = { id: 'apprise-wecom', label: '企业微信机器人', bindingMode: 'credential', error: false, bound: true } as const
     expect(channelSummary(item).summary).toContain('未验证投递')
     expect(channelSummary({ ...item, error: true, bound: false }).summary).toBe('本地配置无效')
     expect(channelSummary({ ...item, bindingMode: 'none' }).summary).toContain('只读')

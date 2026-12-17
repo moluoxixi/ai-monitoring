@@ -61,7 +61,7 @@ if (-not (Test-Path $EnvFile)) {
     $EnvText = Get-Content -Raw -LiteralPath $EnvFile
     $EnvText = $EnvText -replace "(?m)^AIMONITOR_INGEST_TOKEN=.*$", "AIMONITOR_INGEST_TOKEN=$IngestToken"
     Set-Content -LiteralPath $EnvFile -Value $EnvText -Encoding UTF8
-    Write-Host "Created .env with a random local API token. Add optional Apprise URLs there when needed."
+    Write-Host "Created .env with a random local API token. Configure notification channels in the dashboard."
 } else {
     Write-Host ".env already exists; leaving it unchanged."
 }

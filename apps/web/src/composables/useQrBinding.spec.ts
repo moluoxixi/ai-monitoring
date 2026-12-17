@@ -104,6 +104,7 @@ describe('QR binding sessions', () => {
     finish()
     await pending
     expect(view.state.value).toBe('cancelled')
+    expect(changed).not.toHaveBeenCalled()
     expect(render).not.toHaveBeenCalled()
     expect(monitorApi.waitBinding).not.toHaveBeenCalled()
   })

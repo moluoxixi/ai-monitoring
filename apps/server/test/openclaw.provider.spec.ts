@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { AppConfigService } from '../src/config/app-config.service';
 import type { DatabaseService } from '../src/database/database.service';
 import { OPENCLAW_QQ, OPENCLAW_WEIXIN, OpenClawProvider } from '../src/channels/openclaw.provider';
-import { DeliveryOutcomeUnknownError } from '../src/channels/channel-provider';
+import { DeliveryOutcomeUnknownError, GatewayNotReadyError } from '../src/channels/channel-provider';
 import { ProcessExecutionError } from '../src/channels/process-runner.service';
 import type { ProcessRunnerService } from '../src/channels/process-runner.service';
 
@@ -192,6 +192,24 @@ describe('OpenClawProvider binding', () => {
       expect.arrayContaining(['message', 'send', '--channel', OPENCLAW_WEIXIN, '--message', 'title\n\nbody', '--json']),
       expect.objectContaining({ redact: expect.arrayContaining(['self@im.wechat', 'weixin-account']) }),
     );
+  });
+
+  it('defers a managed QQ gateway failure before cron run without scheduling a later announcement', async () => {
+    vi.stubEnv('AIMONITOR_MANAGED_GATEWAY', '1');
+    saveBindings({ [OPENCLAW_QQ]: qqRoute });
+    run.mockRejectedValueOnce(new ProcessExecutionError('gateway closed (1006)'));
+    await expect(provider.send(OPENCLAW_QQ, 'mock')).rejects.toBeInstanceOf(GatewayNotReadyError);
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(['cron', 'add', '--disabled']));
+  });
+
+  it('recognizes QQ after reconnect even when the plugin retains the previous socket error', async () => {
+    saveBindings({ [OPENCLAW_QQ]: qqRoute });
+    const account = { accountId: 'default', running: true, lastError: '1006', lastConnectedAt: 123 };
+    for (const connected of [false, true]) {
+      run.mockResolvedValueOnce(JSON.stringify({ channelAccounts: { qqbot: [{ ...account, connected }] } }));
+      expect((await provider.status())[0]).toMatchObject({ bound: true, connected, deliverable: connected, error: !connected });
+    }
   });
 
   it('sends QQ through the running Gateway cron announcement path', async () => {

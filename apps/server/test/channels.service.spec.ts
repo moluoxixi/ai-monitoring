@@ -4,7 +4,6 @@ import { ChannelsController } from '../src/channels/channels.controller';
 import type { ChannelProvider, ChannelStatus } from '../src/channels/channel-provider';
 import type { AppriseProvider } from '../src/channels/apprise.provider';
 import type { OpenClawProvider } from '../src/channels/openclaw.provider';
-import type { PushPlusProvider } from '../src/channels/pushplus.provider';
 
 const provider = (ids: string[], available = ids): ChannelProvider => ({
   ids,
@@ -16,7 +15,6 @@ const provider = (ids: string[], available = ids): ChannelProvider => ({
 describe('ChannelsService', () => {
   const channels = (openClaw: ChannelProvider): ChannelsService => new ChannelsService(
     provider([]) as unknown as AppriseProvider,
-    provider([]) as unknown as PushPlusProvider,
     openClaw as unknown as OpenClawProvider,
   );
 
@@ -96,31 +94,34 @@ describe('ChannelsService', () => {
     expect(openClaw.waitBinding).toHaveBeenCalledWith(item.id, id);
     expect(openClaw.cancelBinding).toHaveBeenCalledWith(item.id, id);
     await controller.getChannels();
-    expect(openClaw.status).toHaveBeenCalledTimes(3);
+    expect(openClaw.status).toHaveBeenCalledTimes(2);
   });
 
-  it('routes every AI client to all currently available channels', () => {
-    const service = new ChannelsService(
-      provider([]) as unknown as AppriseProvider,
-      provider(['pushplus']) as unknown as PushPlusProvider,
-      provider(['openclaw-qq', 'openclaw-weixin'], ['openclaw-qq', 'openclaw-weixin']) as unknown as OpenClawProvider,
-    );
-
-    expect(service.deliveryChannels()).toEqual(['pushplus', 'openclaw-qq', 'openclaw-weixin']);
-  });
-
-  it('forwards the pre-rendered message unchanged to the provider', async () => {
-    const apprise = provider(['apprise-feishu']);
-    const pushPlus = provider([]);
-    const openClaw = provider([]);
-    const service = new ChannelsService(
-      apprise as unknown as AppriseProvider,
-      pushPlus as unknown as PushPlusProvider,
-      openClaw as unknown as OpenClawProvider,
-    );
-
-    await service.send('apprise-feishu', '(Codex CLI) 任务已完成\n\n[任务ID:42]\n\n任务结果');
-
-    expect(apprise.send).toHaveBeenCalledWith('apprise-feishu', '(Codex CLI) 任务已完成\n\n[任务ID:42]\n\n任务结果');
+  it('keeps only the four supported IDs across local snapshots, full status, routing and delivery', async () => {
+    const retired = ['pushplus', 'channel-1', 'apprise-feishu'];
+    const expected = ['openclaw-weixin', 'openclaw-qq', 'apprise-wecom', 'apprise-webhook'];
+    const apprise = provider(['apprise-wecom', 'apprise-webhook', ...retired]);
+    const openClaw = provider(['openclaw-qq', 'openclaw-weixin']);
+    for (const adapter of [openClaw, apprise]) {
+      vi.mocked(adapter.status).mockResolvedValue(adapter.ids.map((id) => ({ ...item, id })));
+    }
+    const service = new ChannelsService(apprise as AppriseProvider, openClaw as OpenClawProvider);
+    const controller = new ChannelsController(service);
+    expect((await service.snapshot()).map(({ id }) => id)).toEqual(expected);
+    expect((await controller.getChannels()).map(({ id }) => id)).toEqual(expected);
+    expect(service.availableChannels()).toEqual(expected);
+    expect(service.deliveryChannels()).toEqual(expected);
+    for (const id of retired) {
+      await expect(controller.startBinding(id)).rejects.toMatchObject({ status: 404 });
+      await expect(controller.waitBinding(id)).rejects.toMatchObject({ status: 404 });
+      await expect(controller.cancelBinding(id)).rejects.toMatchObject({ status: 404 });
+      await expect(controller.bindCredential(id, { values: {} })).rejects.toMatchObject({ status: 404 });
+      await expect(controller.unbind(id)).rejects.toMatchObject({ status: 404 });
+      await expect(service.send(id, 'test')).rejects.toMatchObject({ status: 404 });
+    }
+    const message = '(Codex CLI) 任务已完成\n\n[任务ID:42]\n\n任务结果';
+    for (const channel of expected) await service.send(channel, message);
+    expect(vi.mocked(openClaw.send).mock.calls).toEqual(expected.slice(0, 2).map((id) => [id, message]));
+    expect(vi.mocked(apprise.send).mock.calls).toEqual(expected.slice(2).map((id) => [id, message]));
   });
 });

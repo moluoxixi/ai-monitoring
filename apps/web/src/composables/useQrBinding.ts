@@ -32,7 +32,6 @@ export const useQrBinding = (channel: string, changed: () => void, cancelFailed:
     if (!active) return
     stop(true)
     state.value = 'cancelled'
-    changed()
   }
   onScopeDispose(cancel)
 
@@ -40,7 +39,6 @@ export const useQrBinding = (channel: string, changed: () => void, cancelFailed:
     stop(true)
     state.value = 'failed'
     message.value = reason instanceof Error ? reason.message : '无法确认绑定状态，请刷新后重试'
-    changed()
   }
 
   const display = async (session: Session, url: string) => {
@@ -72,7 +70,7 @@ export const useQrBinding = (channel: string, changed: () => void, cancelFailed:
       stop(false)
       state.value = result.state
       message.value = result.message
-      changed()
+      if (saved) changed()
     } catch (error) {
       if (session === active) fail(error)
     }
@@ -94,7 +92,6 @@ export const useQrBinding = (channel: string, changed: () => void, cancelFailed:
       stop(true)
       state.value = 'expired'
       message.value = '等待超时，请刷新通道状态后重试'
-      changed()
     }, 5 * 60_000)
     try {
       const result = await monitorApi.startBinding(channel, session.id, session.controller.signal)

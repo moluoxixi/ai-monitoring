@@ -2,7 +2,9 @@ import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
-import { DeliveryOutcomeUnknownError } from '../channels/channel-provider';
+import { DeliveryOutcomeUnknownError, GatewayNotReadyError } from '../channels/channel-provider';
+import { isSupportedChannel } from '../channels/supported-channels';
+import { isCodexInternalMessage } from '../events/codex-message';
 import { DatabaseService, utcNow } from '../database/database.service';
 import type { DeliveryRow } from '../database/database.types';
 import { cleanAnswerText, truncateText } from '../utils/event-text';
@@ -106,7 +108,10 @@ export class DeliveryWorkerService implements OnModuleDestroy {
     const capacity = MAX_IN_FLIGHT_DELIVERIES - this.inFlight.size;
     if (capacity <= 0) return;
     try {
-      for (const delivery of this.database.claimDueDeliveries(utcNow(), capacity, LEASE_MS)) {
+      const now = utcNow();
+      const allowQq = process.env.AIMONITOR_MANAGED_GATEWAY !== '1'
+        || (this.database.hasDueQq(now) && this.channels.qqReady());
+      for (const delivery of this.database.claimDueDeliveries(now, capacity, LEASE_MS, allowQq)) {
         this.startDelivery(delivery);
       }
     } catch (error) {
@@ -147,6 +152,13 @@ export class DeliveryWorkerService implements OnModuleDestroy {
     // A follow-up turn may have suppressed this provisional delivery after it
     // was claimed. Do not create an external side effect for a stale claim.
     if (!this.database.isClaimedDeliveryActive(row.id, row.lease_token)) return;
+    if (!isSupportedChannel(row.channel) || (row.client.startsWith('codex-')
+      && isCodexInternalMessage(row.metadata?.task_summary || row.message))) {
+      this.database.markClaimedDelivery(row.id, row.lease_token, {
+        state: 'archived', attempts: row.attempts, nextAttemptAt: utcNow(), lastError: '非用户任务或通道已停用',
+      });
+      return;
+    }
     const attempts = row.attempts + 1;
     const renewal = setInterval(() => {
       if (this.abandoning) return;
@@ -171,10 +183,17 @@ export class DeliveryWorkerService implements OnModuleDestroy {
       });
     } catch (error) {
       if (this.abandoning) return;
+      if (error instanceof GatewayNotReadyError) {
+        this.database.markClaimedDelivery(row.id, row.lease_token, {
+          state: 'pending', attempts: row.attempts, lastError: error.message,
+          nextAttemptAt: new Date(Date.now() + 3_000).toISOString().replace(/\.\d{3}Z$/, '+00:00'),
+        });
+        return;
+      }
       if (error instanceof DeliveryOutcomeUnknownError) {
         const now = utcNow();
         this.database.markClaimedDelivery(row.id, row.lease_token, {
-          state: 'dead',
+          state: 'unconfirmed',
           attempts,
           nextAttemptAt: now,
           lastError: error.message.slice(0, 2000),

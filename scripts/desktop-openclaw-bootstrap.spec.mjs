@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -129,15 +129,15 @@ function fixture(t) {
       'installed-plugin-index', JSON.stringify(records), JSON.stringify([{ rootDir: runner }]), '[]',
     )
   })
-  const run = (failure = '', target = state) => {
-    const result = spawnSync(process.execPath, [join(resources, 'scripts/desktop-openclaw-bootstrap.mjs')], {
+  const run = (failure = '', target = state, location = resources, env = {}) => {
+    const result = spawnSync(process.execPath, [join(location, 'scripts/desktop-openclaw-bootstrap.mjs')], {
       encoding: 'utf8',
-      cwd: resources,
+      cwd: location,
       env: {
         PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
         HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home,
-        OPENCLAW_STATE_DIR: target, AIMONITOR_RESOURCE_ROOT: resources,
-        AIMONITOR_REPLY_TOKEN: 'fake-private-token', LOG: log, FAIL: failure,
+        OPENCLAW_STATE_DIR: target, AIMONITOR_RESOURCE_ROOT: location,
+        AIMONITOR_REPLY_TOKEN: 'fake-private-token', LOG: log, FAIL: failure, ...env,
       },
     })
     assert.ifError(result.error)
@@ -199,7 +199,52 @@ test('portable template boots offline at a different path and a second launch re
   const moved = state + ' moved'
   renameSync(state, moved)
   run('', moved)
+  assert.equal(calls()[first.length][1], 'registry')
   assertInstalled(moved, resources)
+})
+
+test('AppTranslocation only repairs the reply source and peer links, preserving login data without CLI calls', t => {
+  const { root, template, resources, state, run, calls } = fixture(t)
+  prepareOpenClawTemplate(template, resources)
+  run()
+  const account = join(state, 'openclaw-weixin/accounts/private.json')
+  put(account, 'account fixture')
+  const config = join(state, 'openclaw.json')
+  const saved = readFileSync(config)
+  const first = calls()
+  const alias = join(root, 'overlapping-mount')
+  symlinkSync(resources, alias, 'junction')
+  run('', state, alias)
+  assert.match(readlinkSync(join(state, plugins[0][3], 'node_modules/openclaw')), /overlapping-mount/)
+  assert.deepEqual(calls(), first)
+  let previous = resources
+  for (const mount of ['initial', 'second']) {
+    const moved = join(root, 'AppTranslocation', mount, 'd', 'AI Monitor.app', 'Contents', 'Resources')
+    mkdirSync(dirname(moved), { recursive: true })
+    renameSync(previous, moved)
+    run('', state, moved)
+    assertInstalled(state, moved)
+    assert.deepEqual(calls(), first)
+    assert.equal(JSON.parse(readFileSync(join(state, marker), 'utf8')).resourceRoot, moved)
+    assert.deepEqual(readFileSync(config), saved)
+    assert.equal(readFileSync(account, 'utf8'), 'account fixture')
+    previous = moved
+  }
+  run('', state, previous, { AIMONITOR_REPLY_URL: 'http://127.0.0.1:20000/api/replies/inbound' })
+  assert.equal(calls()[first.length][1], 'registry')
+  assertInstalled(state, previous)
+})
+
+test('a correct marker cannot hide package version drift', t => {
+  const { template, resources, state, run, calls } = fixture(t)
+  prepareOpenClawTemplate(template, resources)
+  run()
+  const first = calls()
+  const [, name, , path] = plugins[0]
+  put(join(state, path, 'package.json'), JSON.stringify({ name, version: '2.0.0' }))
+  run('refresh')
+  assert.equal(calls()[first.length][1], 'registry')
+  assert.equal(existsSync(join(state, marker)), false)
 })
 
 test('legacy user state is repaired before trusting its marker and survives a failed refresh', t => {

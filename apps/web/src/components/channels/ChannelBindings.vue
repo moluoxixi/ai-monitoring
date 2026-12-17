@@ -2,14 +2,14 @@
 import { computed } from 'vue'
 import { Message, Refresh } from '@element-plus/icons-vue'
 import type { ChannelStatus } from '../../types/monitor'
+import { notificationChannels } from '../../utils/notification-channels'
 import { channelSummary, platformInitial } from '../../utils/presentation'
 
 const props = defineProps<{ channels: ChannelStatus[]; checking: boolean; error: string; saving: boolean }>()
 const emit = defineEmits<{ refresh: []; bind: [channel: string]; unbind: [channel: string] }>()
-const rows = computed(() => [...props.channels]
-  .sort((a, b) => Number(b.bindingMode === 'qr') - Number(a.bindingMode === 'qr'))
+const rows = computed(() => notificationChannels(props.channels)
   .map(channel => ({ channel, ...channelSummary(channel) })))
-const boundCount = computed(() => props.channels.filter(channel => channel.bound).length)
+const boundCount = computed(() => rows.value.filter(row => row.channel.bound).length)
 </script>
 
 <template>
@@ -17,7 +17,7 @@ const boundCount = computed(() => props.channels.filter(channel => channel.bound
     <div class="section-heading">
       <span class="section-icon"><el-icon><Message /></el-icon></span>
       <strong>全局通知通道</strong>
-      <small>已绑定 {{ boundCount }} / {{ channels.length }}</small>
+      <small>已绑定 {{ boundCount }} / {{ rows.length }}</small>
       <el-button :icon="Refresh" size="small" :loading="checking" :disabled="saving" @click="emit('refresh')">
         刷新状态
       </el-button>
@@ -48,7 +48,10 @@ const boundCount = computed(() => props.channels.filter(channel => channel.bound
             @click="emit('bind', channel.id)"
           >{{ !channel.bound ? '绑定' : channel.bindingMode === 'qr' ? '重绑 / 换号' : '重新配置' }}</el-button>
         </div>
-        <p v-if="channel.message" class="channel-detail">{{ channel.message }}</p>
+        <p v-if="channel.reconnecting" class="channel-detail">
+          {{ channel.id === 'openclaw-qq' ? '网关或 QQ 正在连接，连接后会发送本次运行中待发的通知。' : '微信连接正在恢复，稍后自动刷新。' }}
+        </p>
+        <p v-else-if="channel.message" class="channel-detail">{{ channel.message }}</p>
       </article>
     </div>
   </section>

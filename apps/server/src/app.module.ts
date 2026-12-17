@@ -10,6 +10,7 @@ import { EventsModule } from './events/events.module';
 import { ExtensionsController } from './extensions/extensions.controller';
 import { ExtensionsModule } from './extensions/extensions.module';
 import { SessionSourcesModule } from './session-sources/session-sources.module';
+import { SessionsModule } from './sessions/sessions.module';
 import { SettingsModule } from './settings/settings.module';
 import { RepliesModule } from './replies/replies.module';
 
@@ -24,6 +25,7 @@ import { RepliesModule } from './replies/replies.module';
     DatabaseModule,
     ChannelsModule,
     EventsModule,
+    SessionsModule,
     DeliveriesModule,
     RepliesModule,
     DashboardModule,

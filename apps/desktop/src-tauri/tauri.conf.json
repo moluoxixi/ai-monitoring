@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "url": "desktop-startup.html",
         "title": "AI Monitor",
         "width": 1220,
         "height": 820,

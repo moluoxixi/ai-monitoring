@@ -15,7 +15,7 @@ import { CodexSessionWatcherService } from '../src/events/codex-session-watcher.
 import { QoderSessionWatcherService } from '../src/events/qoder-session-watcher.service';
 import { SessionSourcesService } from '../src/session-sources/session-sources.service';
 import type { BuiltinPreset, SessionRule } from '../src/session-sources/session-source.types';
-import { openSessionFile, verifySessionFile } from '../src/session-sources/safe-file';
+import * as files from '../src/session-sources/safe-file';
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -31,20 +31,21 @@ const assistant = (id: string, entrypoint: string, finished = true) => ({
   message: { id, role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: id }] },
 });
 
-function fixture(id: BuiltinPreset = 'codex') {
+function fixture(id: BuiltinPreset = 'codex', legacy = false) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'source-watchers-')));
   const root = join(base, 'default');
   const folder = join(base, 'configured');
   mkdirSync(root);
   mkdirSync(folder);
   const config = {
-    dbPath: join(base, 'monitor.db'), dataRoot: base, codexSessionsPath: root, codexBackfillMinutes: 120,
+    dbPath: join(base, 'monitor.db'), dataRoot: base, codexSessionsPath: root,
     claudeDesktopTranscriptsPath: join(base, 'claude'), qoderSessionsPath: join(base, 'qoder'),
     qoderLogsPath: join(base, 'logs'), sessionRoots: JSON.stringify([folder]),
   } as AppConfigService;
+  if (legacy) writeFileSync(config.dbPath, '');
   const sources = new SessionSourcesService(config);
   const ingest = vi.fn();
-  const channels = { deliveryChannels: () => ['notice'] } as unknown as ChannelsService;
+  const channels = { deliveryChannels: () => ['openclaw-qq'] } as unknown as ChannelsService;
   const ingestion = { ingest } as unknown as EventIngestionService;
   const Watcher = {
     codex: CodexSessionWatcherService,
@@ -107,7 +108,7 @@ describe('Built-in session rules', () => {
     await vi.waitFor(() => expect(ingest).toHaveBeenCalledTimes(4), { timeout: 4_000 });
     expect(ingest).toHaveBeenLastCalledWith(expect.objectContaining({
       source_event_id: 'branch:enabled:completed',
-    }), ['notice']);
+    }), ['openclaw-qq']);
   });
 
   it('observes an immediate first Codex write despite a slightly older filesystem timestamp', async () => {
@@ -123,6 +124,30 @@ describe('Built-in session rules', () => {
     utimesSync(path, rounded, rounded);
     await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
     expect(ingest.mock.calls[0]![0].metadata.turn_id).toBe('live');
+  });
+
+  it('discards a Codex read already in flight when the source changes', async () => {
+    const { root, folder, watcher, configure, ingest } = fixture();
+    const old = join(root, 'old.jsonl');
+    const current = join(folder, 'current.jsonl');
+    writeFileSync(old, lines(meta));
+    writeFileSync(current, lines(meta, done('offline')));
+    watcher.onModuleInit();
+    const original = files.openSessionFile;
+    const open = vi.spyOn(files, 'openSessionFile').mockImplementationOnce(async (...args) => {
+      const handle = await original(...args);
+      configure({}, true, true);
+      appendFileSync(current, lines(done('after')));
+      return handle;
+    });
+    try {
+      appendFileSync(old, lines(done('superseded')));
+      await vi.waitFor(() => expect(ingest).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ source_event_id: 'branch:after:completed' }), ['openclaw-qq'],
+      ), { timeout: 4_000 });
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it('discovers new Codex date directories, files created in one burst, and later appends', async () => {
@@ -245,10 +270,10 @@ describe('Built-in session rules', () => {
     await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
     expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
       source_event_id: 'branch:new:completed', message: '提问：resume',
-    }), ['notice']);
+    }), ['openclaw-qq']);
   });
 
-  it('uses the saved rule boundary after a restart and recovers only newer offline turns', async () => {
+  it('ignores the old rule timestamp and skips offline turns after each restart', async () => {
     const { config, folder, configure, channels, ingestion, ingest } = fixture();
     const path = join(folder, 'session.jsonl');
     const history = { ...done('before'), timestamp: new Date(Date.now() - 60_000).toISOString() };
@@ -259,13 +284,28 @@ describe('Built-in session rules', () => {
     const restarted = new CodexSessionWatcherService(config, channels, ingestion, restored);
     restarted.onModuleInit();
     try {
+      appendFileSync(path, lines(done('online')));
       await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
       expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
-        source_event_id: 'branch:offline:completed',
-      }), ['notice']);
+        source_event_id: 'branch:online:completed',
+      }), ['openclaw-qq']);
     } finally {
       await restarted.onModuleDestroy();
     }
+  });
+
+  it('keeps legacy installs with no saved install time free of offline deliveries', async () => {
+    const { root, sources, watcher, ingest } = fixture('codex', true);
+    const path = join(root, 'legacy.jsonl');
+    expect(sources.legacyAutoStart).toBe(true);
+    expect(sources.get('codex')!.baselineAt).toBeUndefined();
+    writeFileSync(path, lines(meta, done('offline'), done('failed', { error: { message: 'offline' } })));
+    watcher.onModuleInit();
+    appendFileSync(path, lines(done('online')));
+    await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
+      source_event_id: 'branch:online:completed',
+    }), ['openclaw-qq']);
   });
 
   it('resets the in-memory owner after a same-inode rewrite with an identical suffix', async () => {
@@ -280,7 +320,7 @@ describe('Built-in session rules', () => {
     await reader.syncFile(path);
     expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
       source_event_id: 'second:fresh:completed',
-    }), ['notice']);
+    }), ['openclaw-qq']);
   });
 
   it('counts ignored files and directories against each reconciliation budget', async () => {
@@ -310,13 +350,12 @@ describe('Built-in session rules', () => {
     const path = join(root, 'restart.jsonl');
     const key = createHash('sha256').update(path).digest('hex');
     const open = () => new DatabaseService(config, new ExtensionsService());
-    const baseline = lines(meta, done('delivered'));
-    const prompt = lines(event({ type: 'task_started', turn_id: 'next' }), event({ type: 'user_message', message: 'private prompt' }));
-    const next = lines(done('next'));
-    writeFileSync(path, baseline + prompt + next.slice(0, -2));
     let db = open();
     try {
       const reader = new CodexSessionWatcherService(config, channels, ingestion, sources, db);
+      const baseline = lines(meta, done('delivered'));
+      const prompt = lines(event({ type: 'task_started', turn_id: 'next' }), event({ type: 'user_message', message: 'private prompt' }));
+      writeFileSync(path, baseline);
       ingest.mockImplementationOnce(() => { throw new Error('insert failed'); });
       await expect(reader.syncFile(path)).rejects.toThrow('insert failed');
       expect(db.sessionFileCursor('codex', key)).toBeUndefined();
@@ -327,17 +366,22 @@ describe('Built-in session rules', () => {
       db.onModuleDestroy();
       db = open();
       ingest.mockClear();
-      appendFileSync(path, next.slice(-2));
+      appendFileSync(path, lines(done('offline')) + prompt);
       const restarted = new CodexSessionWatcherService(config, channels, ingestion, sources, db);
-      await restarted.syncFile(path);
-      expect(ingest).toHaveBeenCalledOnce();
-      expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
-        source_event_id: 'branch:next:completed', message: '提问：private prompt',
-      }), ['notice']);
+      restarted.onModuleInit();
+      try {
+        appendFileSync(path, lines(done('next')));
+        await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
+        expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
+          source_event_id: 'branch:next:completed', message: '提问：private prompt',
+        }), ['openclaw-qq']);
+      } finally {
+        await restarted.onModuleDestroy();
+      }
       const replacement = { ...meta, payload: { ...meta.payload, id: 'second' } };
-      writeFileSync(path, lines(replacement, done('delivered')) + prompt + next);
       ingest.mockClear();
       const rewritten = new CodexSessionWatcherService(config, channels, ingestion, sources, db);
+      writeFileSync(path, lines(replacement, done('delivered')) + prompt + lines(done('next')));
       await rewritten.syncFile(path);
       expect(ingest.mock.calls.map(([e]) => e.source_event_id)).toEqual([
         'second:delivered:completed', 'second:next:completed',
@@ -364,7 +408,7 @@ describe('Built-in session rules', () => {
     await (watcher as CodexSessionWatcherService).syncFile(path);
     expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
       source_event_id: 'branch:turn:completed', message: '提问：prompt',
-    }), ['notice'], 'answer');
+    }), ['openclaw-qq'], 'answer');
   });
 
   it('handles both sides of a huge tool record and resumes from an unfinished oversized line', async () => {
@@ -400,15 +444,15 @@ describe('Built-in session rules', () => {
     const target = join(folder, 'outside.jsonl');
     writeFileSync(target, 'outside');
     symlinkSync(folder, join(root, 'redirect'), 'junction');
-    await expect(openSessionFile(root, join(root, 'redirect', 'outside.jsonl'))).rejects.toThrow();
-    await expect(openSessionFile(root, target)).rejects.toThrow();
+    await expect(files.openSessionFile(root, join(root, 'redirect', 'outside.jsonl'))).rejects.toThrow();
+    await expect(files.openSessionFile(root, target)).rejects.toThrow();
     const local = join(root, 'inside.jsonl');
     writeFileSync(local, 'local');
-    const file = await openSessionFile(root, local);
+    const file = await files.openSessionFile(root, local);
     try {
       const replaced = join(root, 'replaced.jsonl');
       writeFileSync(replaced, 'other');
-      await expect(verifySessionFile(root, replaced, file)).rejects.toThrow();
+      await expect(files.verifySessionFile(root, replaced, file)).rejects.toThrow();
     } finally {
       await file.close();
     }

@@ -2,7 +2,8 @@
 import { computed } from 'vue'
 import { CircleCheck, CircleClose, Clock, Document, Warning } from '@element-plus/icons-vue'
 import type { ChannelStatus, ExtensionCard, MonitorEvent } from '../../types/monitor'
-import { deliveryLabel, formatTime, statusLabel, statusTone } from '../../utils/presentation'
+import { formatTime, statusLabel, statusTone } from '../../utils/presentation'
+import EventDeliveries from './EventDeliveries.vue'
 
 const props = defineProps<{
   modelValue: MonitorEvent | null
@@ -24,7 +25,6 @@ const failureMessage = (item: MonitorEvent) => typeof item.metadata.failure_mess
   ? item.metadata.failure_message
   : item.error_code || item.message
 const iconFor = (status: string) => status === 'completed' ? CircleCheck : status === 'interrupted' ? Clock : status === 'unknown' ? Warning : CircleClose
-const channelLabel = (id: string) => props.channels.find(channel => channel.id === id)?.label || id
 </script>
 
 <template>
@@ -59,17 +59,7 @@ const channelLabel = (id: string) => props.channels.find(channel => channel.id =
         <div class="detail-label"><el-icon><CircleClose /></el-icon>失败原因</div>
         <p>{{ failureMessage(event) || '未提供失败信息' }}</p>
       </section>
-      <section class="detail-block">
-        <div class="detail-label">通知状态</div>
-        <div v-if="event.deliveries?.length" class="detail-deliveries">
-          <div v-for="delivery in event.deliveries" :key="delivery.id" class="detail-delivery">
-            <span>{{ channelLabel(delivery.channel) }}</span>
-            <b :class="statusTone(delivery.state === 'sent' ? 'completed' : delivery.state === 'dead' ? 'failed' : 'interrupted')">{{ deliveryLabel(delivery.state) }}</b>
-            <small v-if="delivery.last_error">{{ delivery.last_error }}</small>
-          </div>
-        </div>
-        <p v-else>无投递记录</p>
-      </section>
+      <EventDeliveries :deliveries="event.deliveries" :channels="channels" />
     </div>
     <template #footer>
       <el-button @click="emit('update:modelValue', null)">关闭</el-button>

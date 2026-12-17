@@ -6,6 +6,7 @@ export interface ChannelStatus {
   error: boolean;
   connected?: boolean;
   gatewayReachable?: boolean;
+  reconnecting?: boolean;
   /** Whether the transport's prerequisites are present for a delivery attempt. */
   deliverable?: boolean;
   bindingMode: 'qr' | 'credential' | 'external' | 'none';
@@ -59,3 +60,7 @@ export class DeliveryOutcomeUnknownError extends Error {
     this.name = 'DeliveryOutcomeUnknownError';
   }
 }
+
+
+/** The transport was unavailable before the send could have run. */
+export class GatewayNotReadyError extends Error {}

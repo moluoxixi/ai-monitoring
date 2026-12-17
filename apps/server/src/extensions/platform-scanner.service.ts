@@ -9,7 +9,7 @@ import { AppConfigService } from '../config/app-config.service';
 import { hasClaudeDesktopEntrypoint } from '../events/claude-desktop-transcript';
 import type { DeviceInfo, ExtensionRuntimeState } from './extension.types';
 import {
-  cliDirectories, executable, findCommand, hostInventory, macCodexExecutables, normalizePath,
+  cliDirectories, executable, findCommand, hostInventory, macCodexExecutables, normalizePath, standaloneExecutable,
 } from './platform-discovery';
 
 export interface PlatformScanSnapshot {
@@ -218,9 +218,10 @@ export class PlatformScannerService implements OnModuleInit {
       const next = emptyPlatforms();
       await Promise.all(Object.entries(probes).map(async ([key, probe]) => {
         try {
+          const cli = key.endsWith('-cli');
           const [command, files, monitorConfigured] = await Promise.all([
             findCommand(probe.commands, directories),
-            Promise.all(probe.executables.map(executable)),
+            Promise.all(probe.executables.map(cli ? standaloneExecutable : executable)),
             this.monitorConfigured(key, probe, mode === 'manual' && !this.sources),
           ]);
           const paths = new Set(key === 'codex-desktop' ? macCodex?.paths : undefined);
@@ -230,7 +231,6 @@ export class PlatformScannerService implements OnModuleInit {
           });
           const fragments = probe.processPathFragments?.map(normalizePath);
           const running = runningPaths.some(path => paths.has(path) || fragments?.some(fragment => path.includes(fragment)));
-          const cli = key.endsWith('-cli');
           const cliAvailable = cli && paths.size > 0;
           const installed = !cli && (paths.size > 0
             || !!probe.appxPackageNames?.some(name => inventory.packages.has(name))

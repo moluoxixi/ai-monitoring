@@ -25,7 +25,7 @@ const terminalLine = (payload: Record<string, unknown>, timestamp = new Date().t
 const serviceFor = (directory: string) => {
   const insertEvent = vi.fn();
   const suppressProvisionalFailures = vi.fn();
-  const config = { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService;
+  const config = { codexSessionsPath: directory } as AppConfigService;
   const channels = { deliveryChannels: vi.fn(() => []) } as unknown as ChannelsService;
   const ingestion = { ingest: insertEvent, suppressProvisionalFailures } as unknown as EventIngestionService;
   return { service: new CodexSessionWatcherService(config, channels, ingestion), insertEvent, suppressProvisionalFailures };
@@ -366,8 +366,11 @@ describe('Codex session file synchronization', () => {
   it('ignores copied parent terminals and only ingests turns owned by a persistent fork', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
     const path = join(directory, 'persistent-fork.jsonl');
-    const forkCreatedAt = new Date();
+    // Keep the fixture's same-second fork start inside the live window even
+    // when the test begins in the last 90 milliseconds of the current second.
+    const forkCreatedAt = new Date(Date.now() + 1_000);
     forkCreatedAt.setMilliseconds(5);
     const parentStartedAt = new Date(forkCreatedAt.getTime() - 60_000);
     writeFileSync(path, [
@@ -408,7 +411,6 @@ describe('Codex session file synchronization', () => {
       }, forkCreatedAt.toISOString()),
       terminalLine({ type: 'turn_aborted', turn_id: 'parent-aborted-turn', reason: 'interrupted' }, forkCreatedAt.toISOString()),
     ].join('\n') + '\n');
-    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -457,6 +459,7 @@ describe('Codex session file synchronization', () => {
   it('restores persistent fork ownership before scanning the tail of a large file', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'large-persistent-fork.jsonl');
     const forkCreatedAt = new Date();
     const ownedStartedAt = new Date(forkCreatedAt.getTime() + 1_500);
@@ -486,7 +489,6 @@ describe('Codex session file synchronization', () => {
     appendFileSync(path, `${terminalLine({
       type: 'task_complete', turn_id: 'large-fork-turn', last_agent_message: 'large fork answer',
     }, ownedCompletedAt.toISOString())}\n`);
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -502,6 +504,7 @@ describe('Codex session file synchronization', () => {
   it('does not ingest a fork terminal when its turn ownership cannot be proven', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
     const path = join(directory, 'unknown-fork-boundary.jsonl');
     writeFileSync(path, [
       JSON.stringify({
@@ -511,7 +514,6 @@ describe('Codex session file synchronization', () => {
       terminalLine({ type: 'task_started', turn_id: 'unproven-turn', started_at: 'not-a-time' }),
       terminalLine({ type: 'task_complete', turn_id: 'unproven-turn' }),
     ].join('\n') + '\n');
-    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -522,13 +524,13 @@ describe('Codex session file synchronization', () => {
   it('retains the owner of an old skipped file so later appended turns are ingested', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'old-session.jsonl');
     writeFileSync(path, `${JSON.stringify({
       type: 'session_meta', payload: { id: 'old-session', session_id: 'old-session', source: 'cli' },
     })}\n`);
     const oldTimestamp = new Date(Date.now() - 3 * 60 * 60_000);
     utimesSync(path, oldTimestamp, oldTimestamp);
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
     expect(insertEvent).not.toHaveBeenCalled();
@@ -556,9 +558,6 @@ describe('Codex session file synchronization', () => {
         originator: 'Codex Desktop',
         thread_source: 'cli',
       },
-    })}\n`);
-    appendFileSync(path, `${terminalLine({
-      type: 'task_complete', turn_id: 'desktop-fork-turn', last_agent_message: 'fork completed',
     })}\n`);
     const database = new DatabaseService(
       { dbPath: join(directory, 'monitor.db') } as AppConfigService,
@@ -588,11 +587,14 @@ describe('Codex session file synchronization', () => {
         } as never,
       );
       const watcher = new CodexSessionWatcherService(
-        { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService,
+        { codexSessionsPath: directory } as AppConfigService,
         { deliveryChannels: vi.fn(() => ['openclaw-qq']) } as unknown as ChannelsService,
         ingestion,
       );
 
+      appendFileSync(path, `${terminalLine({
+        type: 'task_complete', turn_id: 'desktop-fork-turn', last_agent_message: 'fork completed',
+      })}\n`);
       await watcher.syncFile(path, true);
 
       expect(database.listEvents(10)[0]).toMatchObject({
@@ -652,11 +654,11 @@ describe('Codex session file synchronization', () => {
   it('recovers the session id before scanning the tail of a large file', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'large.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'large-session' } })}\n`);
     appendFileSync(path, `${'x'.repeat(1024)}\n`.repeat(1100));
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'large-turn' })}\n`);
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -668,6 +670,7 @@ describe('Codex session file synchronization', () => {
   it('recovers the active task summary before scanning the tail of a large file', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'large-summary.jsonl');
     const completedAt = new Date();
     const startedAt = new Date(completedAt.getTime() - 90_000);
@@ -676,7 +679,6 @@ describe('Codex session file synchronization', () => {
     appendFileSync(path, `${terminalLine({ type: 'task_started', turn_id: 'large-summary-turn' }, startedAt.toISOString())}\n`);
     appendFileSync(path, `${'x'.repeat(1024)}\n`.repeat(1100));
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'large-summary-turn' }, completedAt.toISOString())}\n`);
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -697,15 +699,15 @@ describe('Codex session file synchronization', () => {
   it('preserves a turn start across an earlier mismatched terminal event', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'out-of-order-timing.jsonl');
-    const turnBCompletedAt = new Date();
+    const turnBCompletedAt = new Date(Date.now() + 60_000);
     const mismatchedCompletedAt = new Date(turnBCompletedAt.getTime() - 60_000);
     const turnBStartedAt = new Date(turnBCompletedAt.getTime() - 120_000);
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'out-of-order-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_started', turn_id: 'turn-b' }, turnBStartedAt.toISOString())}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'turn-a' }, mismatchedCompletedAt.toISOString())}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'turn-b' }, turnBCompletedAt.toISOString())}\n`);
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
 
@@ -729,15 +731,14 @@ describe('Codex session file synchronization', () => {
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'answer-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'user_message', message: 'summarize this' })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'agent_message', message: 'private final answer' })}\n`);
-    appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'answer-turn' })}\n`);
-    const insertEvent = vi.fn();
     const ingest = vi.fn();
     const service = new CodexSessionWatcherService(
-      { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService,
+      { codexSessionsPath: directory } as AppConfigService,
       { deliveryChannels: vi.fn(() => []) } as unknown as ChannelsService,
       { ingest } as unknown as EventIngestionService,
     );
 
+    appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'answer-turn' })}\n`);
     await service.syncFile(path);
 
     expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
@@ -748,11 +749,11 @@ describe('Codex session file synchronization', () => {
   it('waits for a complete trailing JSON line before advancing the offset', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'partial.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'partial-session' } })}\n`);
     const line = terminalLine({ type: 'task_complete', turn_id: 'partial-turn' });
     appendFileSync(path, line.slice(0, -5));
-    const { service, insertEvent } = serviceFor(directory);
 
     await service.syncFile(path);
     expect(insertEvent).not.toHaveBeenCalled();
@@ -787,11 +788,11 @@ describe('Codex session file synchronization', () => {
   it('suppresses a provisional failure when a follow-up user turn starts', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, suppressProvisionalFailures } = serviceFor(directory);
     const path = join(directory, 'follow-up.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'follow-up-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_started', turn_id: 'turn-2' })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'user_message', message: '继续处理' })}\n`);
-    const { service, suppressProvisionalFailures } = serviceFor(directory);
 
     await service.syncFile(path, true);
 
@@ -801,6 +802,7 @@ describe('Codex session file synchronization', () => {
   it('suppresses a recoverable failure followed by a retry in the same file update', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
     const path = join(directory, 'retry-after-failure.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'retry-session' } })}\n`);
     appendFileSync(path, `${terminalLine({
@@ -809,7 +811,6 @@ describe('Codex session file synchronization', () => {
       error: { message: 'stream disconnected before completion' },
     })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_started', turn_id: 'retry-turn' })}\n`);
-    const { service, insertEvent, suppressProvisionalFailures } = serviceFor(directory);
 
     await service.syncFile(path, true);
 
@@ -821,14 +822,14 @@ describe('Codex session file synchronization', () => {
     expect(insertEvent.mock.invocationCallOrder[0]).toBeLessThan(suppressProvisionalFailures.mock.invocationCallOrder[0]!);
   });
 
-  it('backfills events without creating notification deliveries', async () => {
+  it('avoids all ingestion and channel lookup on a manual scan', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
     const path = join(directory, 'backfill.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'backfill-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'backfill-turn' })}\n`);
     const insertEvent = vi.fn();
-    const config = { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService;
+    const config = { codexSessionsPath: directory } as AppConfigService;
     const deliveryChannels = vi.fn(() => ['openclaw-qq']);
     const channels = { deliveryChannels } as unknown as ChannelsService;
     const service = new CodexSessionWatcherService(
@@ -838,19 +839,22 @@ describe('Codex session file synchronization', () => {
     await service.syncFile(path, false);
 
     expect(deliveryChannels).not.toHaveBeenCalled();
-    expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({
-      source_event_id: 'backfill-session:backfill-turn:completed',
-    }), []);
+    expect(insertEvent).not.toHaveBeenCalled();
   });
 
-  it('creates deliveries for terminal events found during startup recovery', async () => {
+  it('skips all startup terminals even with a legacy 120 minute window and clock skew', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
     const path = join(directory, 'startup-recovery.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'startup-recovery-session' } })}\n`);
-    appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'startup-recovery-turn' })}\n`);
+    for (let index = 0; index < 31; index++) {
+      appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'offline-' + index })}\n`);
+    }
+    appendFileSync(path, `${terminalLine({ type: 'turn_aborted', turn_id: 'future' }, '2099-01-01T00:00:00Z')}\n`);
+    appendFileSync(path, `${terminalLine({ type: 'user_message', message: '继续未完成的任务' })}\n`);
     const insertEvent = vi.fn();
-    const config = { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService;
+    const config = { codexSessionsPath: directory } as AppConfigService;
+    Object.assign(config, { codexBackfillMinutes: 120 });
     const deliveryChannels = vi.fn(() => ['openclaw-qq']);
     const channels = { deliveryChannels } as unknown as ChannelsService;
     const service = new CodexSessionWatcherService(
@@ -858,10 +862,19 @@ describe('Codex session file synchronization', () => {
     );
 
     service.onModuleInit();
-    await vi.waitFor(() => expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({
-      source_event_id: 'startup-recovery-session:startup-recovery-turn:completed',
-    }), ['openclaw-qq']), { timeout: 3_000 });
-    await service.onModuleDestroy();
+    try {
+      await service.syncFile(path);
+      expect(insertEvent).not.toHaveBeenCalled();
+      expect(deliveryChannels).not.toHaveBeenCalled();
+      appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'live' })}\n`);
+      await vi.waitFor(() => expect(insertEvent).toHaveBeenCalledOnce(), { timeout: 3_000 });
+      await service.syncFile(path);
+      expect(insertEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        source_event_id: 'startup-recovery-session:live:completed', message: '提问：继续未完成的任务',
+      }), ['openclaw-qq']);
+    } finally {
+      await service.onModuleDestroy();
+    }
   });
 
   it('notifies for bytes appended after the initial scan snapshot', async () => {
@@ -870,15 +883,15 @@ describe('Codex session file synchronization', () => {
     const path = join(directory, 'startup-race.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'race-session' } })}\n`);
     const backfillEnd = Buffer.byteLength(readFileSync(path));
-    appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'live-turn' })}\n`);
     const insertEvent = vi.fn();
-    const config = { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService;
+    const config = { codexSessionsPath: directory } as AppConfigService;
     const deliveryChannels = vi.fn(() => ['openclaw-qq']);
     const channels = { deliveryChannels } as unknown as ChannelsService;
     const service = new CodexSessionWatcherService(
       config, channels, { ingest: insertEvent } as unknown as EventIngestionService,
     );
 
+    appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'live-turn' })}\n`);
     await service.syncFile(path, false, backfillEnd);
     await service.syncFile(path, true);
 
@@ -893,7 +906,7 @@ describe('Codex session file synchronization', () => {
     const path = join(directory, 'startup-add-race.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'startup-session' } })}\n`);
     const insertEvent = vi.fn();
-    const config = { codexSessionsPath: directory, codexBackfillMinutes: 120 } as AppConfigService;
+    const config = { codexSessionsPath: directory } as AppConfigService;
     const channels = { deliveryChannels: vi.fn(() => ['openclaw-qq', 'openclaw-weixin']) } as unknown as ChannelsService;
     const service = new CodexSessionWatcherService(
       config, channels, { ingest: insertEvent } as unknown as EventIngestionService,
@@ -911,10 +924,10 @@ describe('Codex session file synchronization', () => {
   it('discovers appended terminal events when the filesystem change event is missed', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'missed-change.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'short-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'user_message', message: '你好' })}\n`);
-    const { service, insertEvent } = serviceFor(directory);
     const internals = service as unknown as { discoverFiles(): void; queue: Promise<void> };
 
     await service.syncFile(path);
@@ -934,13 +947,13 @@ describe('Codex session file synchronization', () => {
   it('keeps scanning and recovers when a discovered session file disappears before stat', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const keptPath = join(directory, 'kept.jsonl');
     const vanishedPath = join(directory, 'vanished.jsonl');
     writeFileSync(keptPath, `${JSON.stringify({ type: 'session_meta', payload: { id: 'kept-session' } })}\n`);
     appendFileSync(keptPath, `${terminalLine({ type: 'task_complete', turn_id: 'kept-turn' })}\n`);
     writeFileSync(vanishedPath, `${JSON.stringify({ type: 'session_meta', payload: { id: 'vanished-session' } })}\n`);
     appendFileSync(vanishedPath, `${terminalLine({ type: 'task_complete', turn_id: 'vanished-turn' })}\n`);
-    const { service, insertEvent } = serviceFor(directory);
     const internals = service as unknown as {
       discoverFiles(): void;
       queue: Promise<void>;
@@ -973,12 +986,12 @@ describe('Codex session file synchronization', () => {
   it('keeps scanning sibling files when a discovered directory disappears', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const vanishedDirectory = join(directory, 'vanished-directory');
     mkdirSync(vanishedDirectory);
     const keptPath = join(directory, 'kept-after-directory-race.jsonl');
     writeFileSync(keptPath, `${JSON.stringify({ type: 'session_meta', payload: { id: 'directory-race-session' } })}\n`);
     appendFileSync(keptPath, `${terminalLine({ type: 'task_complete', turn_id: 'directory-race-turn' })}\n`);
-    const { service, insertEvent } = serviceFor(directory);
     const internals = service as unknown as {
       discoverFiles(): void;
       queue: Promise<void>;
@@ -1009,10 +1022,10 @@ describe('Codex session file synchronization', () => {
   it('retries a discovered session file after a transient read failure', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-watcher-'));
     tempDirectories.push(directory);
+    const { service, insertEvent } = serviceFor(directory);
     const path = join(directory, 'retry-discovery.jsonl');
     writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { id: 'retry-discovery-session' } })}\n`);
     appendFileSync(path, `${terminalLine({ type: 'task_complete', turn_id: 'retry-discovery-turn' })}\n`);
-    const { service, insertEvent } = serviceFor(directory);
     const internals = service as unknown as {
       discoverFiles(): void;
       queue: Promise<void>;

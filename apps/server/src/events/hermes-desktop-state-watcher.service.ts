@@ -1,11 +1,12 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import Database from 'better-sqlite3';
 import { watch, type FSWatcher } from 'chokidar';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
 import { ChannelsService } from '../channels/channels.service';
 import type { NormalizedEvent } from '../database/database.types';
+import { sessionLines } from '../session-sources/session-files';
 import { SessionSourcesService } from '../session-sources/session-sources.service';
 import { EventIngestionService } from './event-ingestion.service';
 import { recordValue } from '../utils/event-record';
@@ -57,14 +58,16 @@ export const hermesDesktopCompletedEvent = (row: HermesAssistantRow): Normalized
   };
 };
 
+const isInterruption = (line: string): boolean =>
+  /\]\s*(?:[^\w\s]+\s*)?interrupted during api call\.\s*$/i.test(line) && !/\[subagent(?:[-\]])/i.test(line);
+
 export const parseHermesDesktopLogLine = (
   line: string,
   sourceEventId: string,
   sessionId = '',
   taskSummary = '',
 ): NormalizedEvent | null => {
-  if (!/\]\s*(?:[^\w\s]+\s*)?interrupted during api call\.\s*$/i.test(line)
-    || /\[subagent(?:[-\]])/i.test(line)) return null;
+  if (!isInterruption(line)) return null;
   const summary = summarizeTask(textValue(taskSummary, 2_000));
   return {
     source_event_id: sourceEventId,
@@ -130,9 +133,10 @@ export class HermesDesktopStateWatcherService implements OnModuleInit, OnModuleD
   private database: Database.Database | null = null;
   private watcher: FSWatcher | null = null;
   private timer: NodeJS.Timeout | null = null;
-  private lastTerminalAssistantId = 0;
+  private lastAssistantId = 0;
+  private unfinished: number[] = [];
+  private dataVersion?: number;
   private desktopLogOffset = 0;
-  private desktopLogBaselineCaptured = false;
   private queue = Promise.resolve();
 
   constructor(
@@ -149,25 +153,24 @@ export class HermesDesktopStateWatcherService implements OnModuleInit, OnModuleD
     ].some(path => path?.trim())) return;
     if (existsSync(this.config.hermesStatePath)) {
       try {
-        this.database = new Database(this.config.hermesStatePath, { readonly: true, fileMustExist: true });
-        // Establish a startup baseline so historical terminal rows are not
-        // replayed as fresh desktop notifications after every restart.
-        const baseline = this.database.prepare(`
-          SELECT COALESCE(MAX(m.id), 0) AS id
-          FROM messages m
-          JOIN sessions s ON s.id = m.session_id
-          WHERE s.source = 'tui' AND m.role = 'assistant'
-            AND m.active = 1 AND m.finish_reason IS NOT NULL AND m.finish_reason <> 'tool_calls'
-        `).get() as { id: number };
-        this.lastTerminalAssistantId = baseline.id;
+        const db = new Database(this.config.hermesStatePath, { readonly: true, fileMustExist: true });
+        this.database = db;
+        // A lower-ID assistant can finish in place after a newer session.
+        // Capture the watermark and unfinished IDs in one consistent read.
+        db.transaction(() => {
+          this.lastAssistantId = db.prepare('SELECT COALESCE(MAX(id), 0) FROM messages').pluck().get() as number;
+          this.unfinished = db.prepare(`
+            SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE s.source = 'tui' AND m.role = 'assistant' AND m.active = 1 AND m.finish_reason IS NULL
+          `).pluck().all() as number[];
+        })();
       } catch (error) {
         this.logger.warn(`Unable to open Hermes Desktop state database: ${error instanceof Error ? error.message : String(error)}`);
         this.database?.close();
         this.database = null;
       }
     }
-    this.desktopLogOffset = this.desktopLogSize();
-    this.desktopLogBaselineCaptured = existsSync(this.config.hermesDesktopLogPath);
+    this.desktopLogOffset = this.desktopLogBoundary();
     this.timer = setInterval(() => {
       this.pollCompleted();
       this.pollDesktopLog();
@@ -186,22 +189,34 @@ export class HermesDesktopStateWatcherService implements OnModuleInit, OnModuleD
   private pollCompleted(): void {
     if (!this.database) return;
     try {
+      // The writer is a separate connection. Avoid polling every pending
+      // message when SQLite has not changed since the last completed read.
+      const version = this.database.pragma('data_version', { simple: true }) as number;
+      if (version === this.dataVersion) return;
       const rows = this.database.prepare(`
-        SELECT m.id, m.session_id, m.content, m.finish_reason,
-          (SELECT u.content FROM messages u
+        SELECT m.id, m.session_id, m.finish_reason,
+          CASE WHEN m.finish_reason IS NOT NULL THEN m.content END AS content,
+          CASE WHEN m.finish_reason IS NOT NULL THEN (SELECT u.content FROM messages u
            WHERE u.session_id = m.session_id AND u.role = 'user' AND u.active = 1 AND u.id < m.id
-           ORDER BY u.id DESC LIMIT 1) AS task_summary
+           ORDER BY u.id DESC LIMIT 1) END AS task_summary
         FROM messages m
         JOIN sessions s ON s.id = m.session_id
         WHERE s.source = 'tui' AND m.role = 'assistant' AND m.active = 1
-          AND m.finish_reason IS NOT NULL AND m.finish_reason <> 'tool_calls' AND m.id > ?
+          AND m.id IN (SELECT id FROM messages WHERE id > ? UNION ALL SELECT value FROM json_each(?))
         ORDER BY m.id
-      `).all(this.lastTerminalAssistantId) as HermesAssistantRow[];
+      `).all(this.lastAssistantId, JSON.stringify(this.unfinished)) as HermesAssistantRow[];
+      const unfinished: number[] = [];
       for (const row of rows) {
-        this.lastTerminalAssistantId = Math.max(this.lastTerminalAssistantId, row.id);
+        if (row.finish_reason === null) {
+          unfinished.push(row.id);
+          continue;
+        }
         const event = hermesDesktopCompletedEvent(row);
         if (event) this.ingestion.ingest(event, this.channels.deliveryChannels(), event.metadata.answer_source);
       }
+      this.unfinished = unfinished;
+      this.lastAssistantId = Math.max(this.lastAssistantId, rows.at(-1)?.id ?? 0);
+      this.dataVersion = version;
     } catch (error) {
       this.logger.warn(`Unable to poll Hermes Desktop state: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -209,48 +224,55 @@ export class HermesDesktopStateWatcherService implements OnModuleInit, OnModuleD
 
   private pollDesktopLog(): void {
     if (!existsSync(this.config.hermesDesktopLogPath)) return;
+    let fd: number | undefined;
     try {
-      const bytes = readFileSync(this.config.hermesDesktopLogPath);
-      if (bytes.length < this.desktopLogOffset) {
-        this.desktopLogOffset = bytes.length;
+      fd = openSync(this.config.hermesDesktopLogPath, 'r');
+      const { size } = fstatSync(fd);
+      if (size <= this.desktopLogOffset) {
+        this.desktopLogOffset = size;
         return;
       }
-      if (!this.desktopLogBaselineCaptured) {
-        this.desktopLogOffset = bytes.length;
-        this.desktopLogBaselineCaptured = true;
-        return;
-      }
-      if (bytes.length === this.desktopLogOffset) return;
-      const chunk = bytes.subarray(this.desktopLogOffset);
-      const lastNewline = chunk.lastIndexOf(0x0a);
-      if (lastNewline < 0) return;
-      const complete = chunk.subarray(0, lastNewline + 1).toString('utf8');
-      let relativeOffset = 0;
-      for (const rawLine of complete.split('\n')) {
-        const lineBytes = Buffer.byteLength(rawLine, 'utf8') + 1;
-        if (rawLine.trim()) {
+      const start = this.desktopLogOffset;
+      const chunk = Buffer.allocUnsafe(size - start);
+      const count = readSync(fd, chunk, 0, chunk.length, start);
+      for (const { line, end } of sessionLines(chunk.subarray(0, count), 0)) {
+        if (isInterruption(line)) {
           const context = this.latestTuiSessionContext();
           const event = parseHermesDesktopLogLine(
-            rawLine,
-            `hermes-desktop:log-interrupted:${this.desktopLogOffset + relativeOffset}`,
+            line,
+            `hermes-desktop:log-interrupted:${this.desktopLogOffset}`,
             context?.session_id || '',
             context?.task_summary || '',
           );
           if (event) this.ingestion.ingest(event, this.channels.deliveryChannels());
         }
-        relativeOffset += lineBytes;
+        this.desktopLogOffset = start + end;
       }
-      this.desktopLogOffset += lastNewline + 1;
     } catch (error) {
       this.logger.warn(`Unable to poll Hermes Desktop log: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   }
 
-  private desktopLogSize(): number {
+  private desktopLogBoundary(): number {
+    let fd: number | undefined;
     try {
-      return statSync(this.config.hermesDesktopLogPath).size;
+      fd = openSync(this.config.hermesDesktopLogPath, 'r');
+      const tail = Buffer.allocUnsafe(4096);
+      let offset = fstatSync(fd).size;
+      while (offset) {
+        const length = Math.min(offset, tail.length);
+        offset -= length;
+        const count = readSync(fd, tail, 0, length, offset);
+        const nl = tail.subarray(0, count).lastIndexOf(10);
+        if (nl >= 0) return offset + nl + 1;
+      }
+      return 0;
     } catch {
       return 0;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   }
 

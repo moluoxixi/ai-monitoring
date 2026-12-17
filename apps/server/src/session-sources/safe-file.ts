@@ -52,12 +52,14 @@ export const openSessionFile = async (root: string, path: string): Promise<FileH
   }
 };
 
-export const readSessionFileSync = (root: string, path: string): Buffer => {
+export const readSessionFileSync = (root: string, path: string, maxSize = Infinity): Buffer => {
   const entry = lstatSync(path);
   checkPath(root, path, realpathSync.native(path), entry);
   const fd = openSync(path, flags);
   try {
-    checkIdentity(entry, fstatSync(fd));
+    const opened = fstatSync(fd);
+    checkIdentity(entry, opened);
+    if (opened.size > maxSize) throw new RangeError();
     const bytes = readFileSync(fd);
     const current = lstatSync(path);
     checkPath(root, path, realpathSync.native(path), current);

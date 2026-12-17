@@ -1,15 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gateway;
+mod sidecars;
 
 use gateway::Gateway;
+use sidecars::{Role, Sidecars};
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,21 +19,6 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, RunEvent, Url, WebviewWindow, WindowEvent};
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
-
-struct RuntimeState {
-    server: Mutex<Option<Child>>,
-    gateway: Mutex<Option<Child>>,
-}
-
-struct ServerLaunch {
-    child: Option<Child>,
-    port: u16,
-}
-
-struct GatewayLaunch {
-    child: Option<Child>,
-    connection: Option<Gateway>,
-}
 
 fn load_or_create_reply_token(data_root: &Path) -> AppResult<String> {
     if let Some(token) = std::env::var("AIMONITOR_REPLY_TOKEN")
@@ -210,58 +196,36 @@ fn openclaw_cli_module(resource_root: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.exists())
 }
 
-fn gateway_reachable(port: u16) -> bool {
-    TcpStream::connect_timeout(
+fn require_free_gateway_port(port: u16) -> AppResult<()> {
+    if TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(250),
     )
     .is_ok()
+    {
+        return Err(format!(
+            "端口 {port} 已被占用，无法安全复用外部 Gateway。请停止占用程序，或配置其他 Gateway 端口。"
+        ).into());
+    }
+    Ok(())
 }
 
-// This is diagnostic only. Never delay the monitor window on plugin startup.
-fn check_managed_gateway(app: tauri::AppHandle, resources: PathBuf, gateway: Gateway) {
+// Report child lifecycle only. Authenticated RPC readiness belongs to the
+// server's shared channel probe. A listening socket is not a readiness signal.
+fn watch_gateway(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            let running = app
-                .state::<RuntimeState>()
-                .gateway
-                .lock()
-                .is_ok_and(|mut child| {
-                    child
-                        .as_mut()
-                        .is_some_and(|process| matches!(process.try_wait(), Ok(None)))
-                });
-            if !running || Instant::now() >= deadline {
-                append_startup_log(&app, "managed gateway did not start");
-                return;
-            }
-            if gateway_reachable(gateway.port) {
+        while let Ok(status) = app.state::<Sidecars>().try_wait(Role::Gateway) {
+            if status.is_some() {
+                append_startup_log(&app, "managed gateway exited");
                 break;
             }
-            sleep(Duration::from_millis(400));
+            sleep(Duration::from_secs(2));
         }
-        let mut command = Command::new(node_command(&resources).0);
-        gateway.configure_health(&mut command);
-        let ready = command
-            .current_dir(&resources)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|output| Gateway::healthy(&output));
-        // Raw CLI errors can contain credentials or local account details.
-        append_startup_log(
-            &app,
-            if ready {
-                "gateway RPC ready"
-            } else {
-                "gateway RPC health check failed"
-            },
-        );
     });
 }
 
 fn run_openclaw_bootstrap(
+    sidecars: &Sidecars,
     resources: &Path,
     data_root: &Path,
     reply_token: &str,
@@ -274,7 +238,7 @@ fn run_openclaw_bootstrap(
     if !script.exists() {
         return Err(format!("桌面版 OpenClaw 初始化脚本不存在: {}", script.display()).into());
     }
-    let status = command
+    command
         .arg(script)
         .current_dir(resources)
         .env("AIMONITOR_RESOURCE_ROOT", resources)
@@ -294,26 +258,22 @@ fn run_openclaw_bootstrap(
             Stdio::inherit()
         } else {
             Stdio::null()
-        })
-        .status()?;
-    if !status.success() {
-        return Err("OpenClaw 插件初始化失败，请检查用户数据目录权限和插件完整性后重试".into());
-    }
+        });
+    sidecars.spawn(Role::Bootstrap, &mut command)?;
+    sidecars.wait_for_bootstrap(Duration::from_secs(180))?;
     Ok(())
 }
 
 fn launch_gateway(
+    app: &tauri::AppHandle,
     resources: &Path,
     data_root: &Path,
     reply_token: &str,
-) -> AppResult<GatewayLaunch> {
+) -> AppResult<Option<Gateway>> {
     let port = gateway_port();
     let Some(cli_module) = openclaw_cli_module(resources) else {
         if cfg!(debug_assertions) {
-            return Ok(GatewayLaunch {
-                child: None,
-                connection: None,
-            });
+            return Ok(None);
         }
         return Err("桌面包缺少 OpenClaw CLI，无法启动 QQ/微信 Gateway".into());
     };
@@ -323,14 +283,16 @@ fn launch_gateway(
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join("openclaw-state"));
     // Never send credentials to an unknown listener, even for a health check.
-    if gateway_reachable(port) {
-        return Err(format!(
-            "端口 {port} 已被占用，无法安全复用外部 Gateway。请停止占用程序，或配置其他 Gateway 端口。"
-        ).into());
-    }
+    require_free_gateway_port(port)?;
     let mut gateway = Gateway::new(state_root, cli_module, port)?;
     fs::create_dir_all(&gateway.state)?;
-    run_openclaw_bootstrap(resources, data_root, reply_token, &gateway)?;
+    let sidecars = app.state::<Sidecars>();
+    startup_progress(app, "正在检查 QQ 和微信插件", false);
+    append_startup_log(app, "plugin bootstrap begin");
+    run_openclaw_bootstrap(&sidecars, resources, data_root, reply_token, &gateway)?;
+    append_startup_log(app, "plugin bootstrap complete");
+    // Another process can acquire the port during a cold bootstrap.
+    require_free_gateway_port(port)?;
     gateway.authenticate(reply_token)?;
     let mut command = Command::new(node);
     gateway.configure_server(&mut command);
@@ -354,25 +316,21 @@ fn launch_gateway(
         } else {
             Stdio::null()
         });
-    let child = command.spawn()?;
-    Ok(GatewayLaunch {
-        child: Some(child),
-        connection: Some(gateway),
-    })
+    sidecars.spawn(Role::Gateway, &mut command)?;
+    append_startup_log(app, "managed gateway spawned");
+    Ok(Some(gateway))
 }
 
 fn launch_server(
     app: &tauri::AppHandle,
     gateway: Option<&Gateway>,
     reply_token: &str,
-) -> AppResult<ServerLaunch> {
+    started_at_ms: u128,
+) -> AppResult<()> {
     let resources = resource_root(app)?;
     let data_root = writable_data_root(app)?;
     let (node, entry) = node_command(&resources);
     let port = monitor_port();
-    if health_check(port) {
-        return Ok(ServerLaunch { child: None, port });
-    }
     if TcpListener::bind(("127.0.0.1", port)).is_err() {
         return Err(format!(
             "端口 {port} 已被其它程序占用。AI 客户端 hooks 默认连接该端口，请先停止占用程序后再启动 AI Monitor。"
@@ -385,6 +343,7 @@ fn launch_server(
     let mut command = Command::new(node);
     command
         .arg(entry)
+        .arg(format!("--desktop-started-at-ms={started_at_ms}"))
         .current_dir(&resources)
         .env("AIMONITOR_HOST", "127.0.0.1")
         .env("AIMONITOR_DESKTOP_PICKER", "1")
@@ -408,11 +367,8 @@ fn launch_server(
     if let Some(gateway) = gateway {
         gateway.configure_client(&mut command);
     }
-    let child = command.spawn()?;
-    Ok(ServerLaunch {
-        child: Some(child),
-        port,
-    })
+    app.state::<Sidecars>().spawn(Role::Monitor, &mut command)?;
+    Ok(())
 }
 
 fn health_check(port: u16) -> bool {
@@ -429,7 +385,11 @@ fn health_check(port: u16) -> bool {
         return false;
     }
     let mut response = String::new();
-    if stream.read_to_string(&mut response).is_err() {
+    if stream
+        .take(64 * 1024)
+        .read_to_string(&mut response)
+        .is_err()
+    {
         return false;
     }
     let Some((headers, body)) = response.split_once("\r\n\r\n") else {
@@ -444,9 +404,12 @@ fn health_check(port: u16) -> bool {
     payload.get("ok") == Some(&serde_json::Value::Bool(true)) && payload.get("stats").is_some()
 }
 
-fn wait_for_health(port: u16, timeout: Duration) -> AppResult<()> {
+fn wait_for_health(sidecars: &Sidecars, port: u16, timeout: Duration) -> AppResult<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if sidecars.try_wait(Role::Monitor)?.is_some() {
+            return Err("AI Monitor 本地服务已提前退出，请检查数据目录和端口占用".into());
+        }
         if health_check(port) {
             return Ok(());
         }
@@ -459,23 +422,6 @@ fn navigate_to_server(window: &WebviewWindow, port: u16) -> AppResult<()> {
     let url = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
     window.navigate(url)?;
     Ok(())
-}
-
-fn stop_child(child: &mut Child) {
-    #[cfg(target_os = "windows")]
-    {
-        let pid = child.id();
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
 }
 
 fn append_startup_log(app: &tauri::AppHandle, message: &str) {
@@ -498,6 +444,48 @@ fn append_startup_log(app: &tauri::AppHandle, message: &str) {
     }
 }
 
+fn startup_progress(app: &tauri::AppHandle, message: &str, failed: bool) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let text = serde_json::json!(message);
+        let _ = window.eval(format!("window.updateStartup?.({text}, {failed})"));
+    }
+}
+
+fn start_monitor(app: &tauri::AppHandle) -> AppResult<()> {
+    // Bootstrap can take seconds. The launch instant belongs to this attempt
+    // only, never to a persisted setting or a restarted monitor.
+    let started_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let port = monitor_port();
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or("主窗口不可用")?;
+    append_startup_log(
+        app,
+        &format!(
+            "startup begin monitor_port={port} gateway_port={}",
+            gateway_port()
+        ),
+    );
+    if health_check(port) {
+        append_startup_log(app, "reusing healthy monitor");
+        return navigate_to_server(&window, port);
+    }
+    let resources = resource_root(app)?;
+    let data_root = writable_data_root(app)?;
+    let reply_token = load_or_create_reply_token(&data_root)?;
+    let gateway = launch_gateway(app, &resources, &data_root, &reply_token)?;
+    startup_progress(app, "正在启动本地监控服务", false);
+    launch_server(app, gateway.as_ref(), &reply_token, started_at_ms)?;
+    append_startup_log(app, "monitor spawned");
+    wait_for_health(&app.state::<Sidecars>(), port, Duration::from_secs(20))?;
+    navigate_to_server(&window, port)?;
+    append_startup_log(app, "monitor ready");
+    if gateway.is_some() {
+        watch_gateway(app.clone());
+    }
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -508,10 +496,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .manage(RuntimeState {
-            server: Mutex::new(None),
-            gateway: Mutex::new(None),
-        })
+        .manage(Sidecars::default())
         .on_window_event(|window, event| {
             if window.label() != MAIN_WINDOW_LABEL {
                 return;
@@ -521,101 +506,31 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .setup(|app| {
-            let result: AppResult<()> = (|| {
-                append_startup_log(app.handle(), "startup begin");
-                create_tray(app.handle())?;
-                let resources = resource_root(app.handle())?;
-                let data_root = writable_data_root(app.handle())?;
-                let reply_token = load_or_create_reply_token(&data_root)?;
-                append_startup_log(
-                    app.handle(),
-                    &format!(
-                        "resources={} data={} monitor_port={} gateway_port={}",
-                        resources.display(),
-                        data_root.display(),
-                        monitor_port(),
-                        gateway_port()
-                    ),
-                );
-                let existing_monitor = health_check(monitor_port());
-                let mut gateway = if existing_monitor {
-                    GatewayLaunch {
-                        child: None,
-                        connection: None,
-                    }
-                } else {
-                    launch_gateway(&resources, &data_root, &reply_token)?
-                };
-                let mut launch =
-                    match launch_server(app.handle(), gateway.connection.as_ref(), &reply_token) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            if let Some(child) = gateway.child.as_mut() {
-                                stop_child(child);
-                            }
-                            return Err(error);
-                        }
-                    };
-                if let Err(error) = wait_for_health(launch.port, Duration::from_secs(20)) {
-                    if let Some(child) = launch.child.as_mut() {
-                        stop_child(child);
-                    }
-                    if let Some(child) = gateway.child.as_mut() {
-                        stop_child(child);
-                    }
-                    return Err(error);
-                }
-                if let Some(window) = app.get_webview_window("main") {
-                    if let Err(error) = navigate_to_server(&window, launch.port) {
-                        if let Some(child) = launch.child.as_mut() {
-                            stop_child(child);
-                        }
-                        if let Some(child) = gateway.child.as_mut() {
-                            stop_child(child);
-                        }
-                        return Err(error);
-                    }
-                }
-                let runtime_state = app.state::<RuntimeState>();
-                {
-                    let mut server = runtime_state
-                        .server
-                        .lock()
-                        .map_err(|_| std::io::Error::other("桌面运行状态锁已损坏"))?;
-                    *server = launch.child;
-                }
-                let mut gateway_state = runtime_state
-                    .gateway
-                    .lock()
-                    .map_err(|_| std::io::Error::other("桌面 Gateway 状态锁已损坏"))?;
-                *gateway_state = gateway.child;
-                drop(gateway_state);
-                if let Some(connection) = gateway.connection {
-                    check_managed_gateway(app.handle().clone(), resources, connection);
-                }
-                append_startup_log(app.handle(), "startup ready");
-                Ok(())
-            })();
-            if let Err(error) = &result {
-                append_startup_log(app.handle(), &format!("startup failed: {error}"));
+        .setup(|app| create_tray(app.handle()))
+        .on_page_load(|webview, page| {
+            if webview.label() != MAIN_WINDOW_LABEL
+                || page.url().path() != "/desktop-startup.html"
+                || !matches!(page.event(), tauri::webview::PageLoadEvent::Finished)
+            {
+                return;
             }
-            result
+            let app = webview.app_handle().clone();
+            if !app.state::<Sidecars>().begin() {
+                return;
+            }
+            std::thread::spawn(move || {
+                if let Err(error) = start_monitor(&app) {
+                    app.state::<Sidecars>().stop(false);
+                    append_startup_log(&app, &format!("startup failed: {error}"));
+                    startup_progress(&app, &error.to_string(), true);
+                }
+            });
         })
         .build(tauri::generate_context!())
         .expect("error while building AI Monitor desktop application")
         .run(|app, event| {
             if matches!(event, RunEvent::Exit) {
-                if let Ok(mut state) = app.state::<RuntimeState>().server.lock() {
-                    if let Some(mut child) = state.take() {
-                        stop_child(&mut child);
-                    }
-                }
-                if let Ok(mut state) = app.state::<RuntimeState>().gateway.lock() {
-                    if let Some(mut child) = state.take() {
-                        stop_child(&mut child);
-                    }
-                }
+                app.state::<Sidecars>().stop(true);
             }
         });
 }

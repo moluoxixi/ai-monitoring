@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -145,6 +145,78 @@ describe('Qoder Desktop completion parser', () => {
 });
 
 describe('Qoder session file synchronization', () => {
+  it('keeps the first live write in a directory created after binding without importing restored files', async () => {
+    const root = join(temporaryRoot(), 'created-later');
+    const { service, ingest } = serviceFor(root, join(root, 'logs'));
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 60_000);
+    try { service.onModuleInit(); } finally { clock.mockRestore(); }
+    try {
+      mkdirSync(root);
+      const answer = (id: string) => assistantLine('s', [{ type: 'text', text: id }], {
+        id, entrypoint: 'cli', stopReason: 'end_turn',
+      }) + '\n';
+      const old = join(root, 'restored.jsonl');
+      writeFileSync(old, answer('offline'));
+      utimesSync(old, 1, 1);
+      writeFileSync(join(root, 'new.jsonl'), answer('live'));
+      (service as unknown as { startRoots(): void }).startRoots();
+      await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 3_000 });
+      await service.syncFile(old);
+      expect(ingest).toHaveBeenCalledOnce();
+      expect(ingest.mock.calls[0]?.[0].source_event_id).toBe('qoder-session:s:live');
+    } finally { await service.onModuleDestroy(); }
+  });
+
+  it('seeds old CLI terminals on the first sync and handles a split write before the first add', async () => {
+    const root = temporaryRoot();
+    const path = join(root, 'old.jsonl');
+    const answer = (id: string) => assistantLine('s', [{ type: 'text', text: '完成' }], {
+      id, entrypoint: 'cli', stopReason: 'end_turn',
+    }) + '\r\n';
+    const old = [userLine('s', '历史任务', 'cli'), answer('offline'), userLine('s', '进行中的任务', 'cli'), ''].join('\n');
+    const live = Buffer.from(answer('live'));
+    const cut = live.indexOf('完') + 1;
+    writeFileSync(path, Buffer.concat([Buffer.from(old), live.subarray(0, cut)]));
+    const { service, ingest } = serviceFor(root, join(root, 'logs'), ['openclaw-qq']);
+    service.onModuleInit();
+    try {
+      appendFileSync(path, live.subarray(cut));
+      await service.syncFile(path);
+      await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce());
+      expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
+        source_event_id: 'qoder-session:s:live', message: '提问：进行中的任务',
+      }), ['openclaw-qq'], '完成');
+      writeFileSync(path, '\n' + old + answer('live') + answer('next'));
+      await service.syncFile(path);
+      await service.syncFile(path);
+      expect(ingest).toHaveBeenCalledTimes(2);
+      expect(ingest.mock.calls[1]?.[0].source_event_id).toBe('qoder-session:s:next');
+    } finally { await service.onModuleDestroy(); }
+  });
+
+  it('uses only new completion log entries when the log is rewritten with offline history', async () => {
+    const root = temporaryRoot();
+    const transcriptDirectory = join(root, 'project', 'transcript');
+    const logDirectory = join(root, 'logs', 'run', 'window1');
+    mkdirSync(transcriptDirectory, { recursive: true });
+    mkdirSync(logDirectory, { recursive: true });
+    const transcript = join(transcriptDirectory, 's.jsonl');
+    const log = join(logDirectory, 'agent.log');
+    const offline = completionLine('s') + '\n';
+    writeFileSync(transcript, [userLine('s', '旧会话'), assistantLine('s', '新回复'), ''].join('\n'));
+    writeFileSync(log, offline);
+    const { service, ingest } = serviceFor(root, join(root, 'logs'), ['openclaw-qq']);
+    service.onModuleInit();
+    try {
+      await service.syncFile(log);
+      writeFileSync(log, '\n' + offline + completionLine('s', '2026-08-17 12:00:01.123') + '\n');
+      await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 3_000 });
+      expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
+        source_event_id: 'qoder-log:s:20260817120001123', message: '提问：旧会话',
+      }), ['openclaw-qq'], '新回复');
+    } finally { await service.onModuleDestroy(); }
+  });
+
   it('uses existing CLI content as context without replaying it, then notifies for an appended completion', async () => {
     const root = temporaryRoot();
     const path = join(root, 'cli-session.jsonl');

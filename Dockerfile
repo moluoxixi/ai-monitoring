@@ -22,13 +22,10 @@ ENV NODE_ENV=production \
     AIMONITOR_PORT=8787 \
     AI_MONITOR_QQBOT_PLUGIN_VERSION=${QQBOT_PLUGIN_VERSION} \
     AI_MONITOR_WEIXIN_PLUGIN_VERSION=${WEIXIN_PLUGIN_VERSION} \
-    OPENCLAW_STATE_DIR=/home/node/.openclaw \
-    PATH=/opt/apprise/bin:$PATH
+    OPENCLAW_STATE_DIR=/home/node/.openclaw
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl python3 python3-venv \
-    && python3 -m venv /opt/apprise \
-    && /opt/apprise/bin/pip install --no-cache-dir "apprise==1.12.0" \
+    && apt-get install --yes --no-install-recommends ca-certificates curl python3 \
     && npm install --global "openclaw@${OPENCLAW_VERSION}" \
     && rm -rf /var/lib/apt/lists/* /root/.cache /root/.npm
 

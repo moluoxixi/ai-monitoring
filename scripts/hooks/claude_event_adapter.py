@@ -1,4 +1,4 @@
-"""Forward one Claude lifecycle event to the local Apprise relay."""
+"""Forward one Claude lifecycle event to the local notification relay."""
 from __future__ import annotations
 import json
 import os

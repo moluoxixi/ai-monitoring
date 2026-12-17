@@ -6,6 +6,7 @@ import type { NormalizedEvent } from '../database/database.types';
 import { ExtensionsService, isCustomClient } from '../extensions/extensions.service';
 import { PlatformScannerService } from '../extensions/platform-scanner.service';
 import { UserSettingsService } from '../settings/user-settings.service';
+import { isCodexInternalMessage, codexUserText } from './codex-message';
 import { cleanAnswerText, isRecoverableFailure, parseHeartbeatResult } from '../utils/event-text';
 
 const VERIFIED_SOURCES: Record<string, Set<string>> = {
@@ -55,6 +56,21 @@ export class EventIngestionService implements OnModuleDestroy {
     if (custom !== (event.source === 'custom-session')
       || (custom && (event.client !== extensionKey || !this.extensions.get(extensionKey).adapter.active))) {
       throw new BadRequestException('invalid or inactive custom session source');
+    }
+    // HTTP producers can carry the same injected control records as JSONL.
+    // Keep those diagnostics local and strip any wrapper around a real task.
+    if (extensionKey.startsWith('codex-') && event.source !== 'dashboard') {
+      const question = event.metadata.task_summary || event.message;
+      if (isCodexInternalMessage(question)) {
+        event.metadata.notification_state = 'diagnostic';
+        event.metadata.terminal = false;
+      } else if (typeof question === 'string') {
+        const cleaned = codexUserText(question);
+        if (cleaned && cleaned !== question.trim()) {
+          event.metadata.task_summary = cleaned;
+          if (event.message.includes(question)) event.message = event.message.replace(question, cleaned);
+        }
+      }
     }
     const metadataSource = event.metadata.answer_source;
     delete event.metadata.answer_source;

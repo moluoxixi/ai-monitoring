@@ -66,8 +66,8 @@ describe('DatabaseService idempotent event enrichment', () => {
       }), prompt.sessionId, prompt.taskSummary, prompt.answerSource, prompt.desktopTranscript);
       expect(watcher.event?.source_event_id).toBe(hookEvent.source_event_id);
 
-      const ingestHook = () => ingestion.ingest(hookEvent, ['pushplus']);
-      const ingestWatcher = () => ingestion.ingest(watcher.event!, ['pushplus'], watcher.answerSource);
+      const ingestHook = () => ingestion.ingest(hookEvent, ['apprise-webhook']);
+      const ingestWatcher = () => ingestion.ingest(watcher.event!, ['apprise-webhook'], watcher.answerSource);
       if (order === 'hook-first') {
         ingestHook();
         ingestWatcher();
@@ -129,7 +129,7 @@ describe('DatabaseService idempotent event enrichment', () => {
       error_code: null,
     };
 
-    const [id] = database.insertEvent(completed, ['pushplus']);
+    const [id] = database.insertEvent(completed, ['apprise-webhook']);
 
     expect(database.listEvents(10)[0]).not.toHaveProperty('answer_text');
     expect(database.getEvent(id)).not.toHaveProperty('answer_text');
@@ -299,11 +299,11 @@ describe('DatabaseService idempotent event enrichment', () => {
       new ExtensionsService(),
     );
 
-    const first = database.insertEvent(event({}, '第一个任务'), ['pushplus'])[0];
-    database.insertEvent({ ...event({}, '第二个任务'), source_event_id: 'session:turn:other' }, ['qq']);
+    const first = database.insertEvent(event({}, '第一个任务'), ['apprise-webhook'])[0];
+    database.insertEvent({ ...event({}, '第二个任务'), source_event_id: 'session:turn:other' }, ['openclaw-qq']);
 
     expect(database.getDeliveriesForEvent(first)).toEqual([
-      expect.objectContaining({ event_id: first, channel: 'pushplus', state: 'pending' }),
+      expect.objectContaining({ event_id: first, channel: 'apprise-webhook', state: 'pending' }),
     ]);
     database.onModuleDestroy();
   });
@@ -341,7 +341,7 @@ describe('DatabaseService idempotent event enrichment', () => {
     const provisional = database.insertEvent({
       ...event({ session_id: 'session', notification_state: 'provisional', failure_message: 'stream disconnected' }, 'stream disconnected'),
       source_event_id: 'session:turn:provisional',
-    }, ['pushplus'], 600_000)[0];
+    }, ['apprise-webhook'], 600_000)[0];
 
     expect(database.suppressProvisionalFailures('codex-cli', 'session')).toBe(1);
     expect(database.getDeliveriesForEvent(provisional)).toEqual([
@@ -361,7 +361,7 @@ describe('DatabaseService idempotent event enrichment', () => {
     const provisional = database.insertEvent({
       ...event({ session_id: 'claimed-session', notification_state: 'provisional', failure_message: '502 upstream' }, '502 upstream'),
       source_event_id: 'claimed:turn:provisional',
-    }, ['pushplus'])[0];
+    }, ['apprise-webhook'])[0];
     const claimed = database.claimDueDeliveries(utcNowForTest(), 20);
 
     expect(claimed).toHaveLength(1);
@@ -398,7 +398,7 @@ describe('DatabaseService idempotent event enrichment', () => {
       expect(db.markClaimedDelivery(active!.id, active!.lease_token!, update)).toBe(false);
       expect(db.isClaimedDeliveryActive(other!.id, other!.lease_token!)).toBe(true);
       expect(db.listDeliveries().filter((item) => item.channel === qq).map((item) => item.state))
-        .toEqual(['dead', 'dead', 'dead', 'sent']);
+        .toEqual(['archived', 'archived', 'archived', 'sent']);
     } finally {
       db.onModuleDestroy();
     }
@@ -410,7 +410,7 @@ describe('DatabaseService idempotent event enrichment', () => {
     const db = new DatabaseService({ dbPath: join(directory, 'monitor.db') } as AppConfigService, new ExtensionsService());
     try {
       for (const client of ['codex-cli', 'missing-a', 'missing-b']) {
-        db.insertEvent({ ...event({}, client), client, source_event_id: client }, ['pushplus']);
+        db.insertEvent({ ...event({}, client), client, source_event_id: client }, ['apprise-webhook']);
       }
       expect(db.countEventsByClient().get('other')).toBe(2);
       expect(db.listEvents(10, 'other').map((item) => item.source_event_id)).toEqual(['missing-b', 'missing-a']);
@@ -428,7 +428,7 @@ describe('DatabaseService idempotent event enrichment', () => {
     const config = { dbPath: join(directory, 'monitor.db') } as AppConfigService;
     const first = new DatabaseService(config, new ExtensionsService());
     const second = new DatabaseService(config, new ExtensionsService());
-    const [eventId, , deliveriesAdded] = first.insertEvent(event({}, 'Codex turn failed'), ['pushplus']);
+    const [eventId, , deliveriesAdded] = first.insertEvent(event({}, 'Codex turn failed'), ['apprise-webhook']);
     expect(deliveriesAdded).toBe(1);
     const claimTime = new Date(Date.now() + 1_000).toISOString().replace(/\.\d{3}Z$/, '+00:00');
 
@@ -436,7 +436,7 @@ describe('DatabaseService idempotent event enrichment', () => {
     const secondClaim = second.claimDueDeliveries(claimTime, 20, 1_000);
 
     expect(firstClaim).toHaveLength(1);
-    expect(firstClaim[0]).toMatchObject({ event_id: eventId, channel: 'pushplus', state: 'claimed' });
+    expect(firstClaim[0]).toMatchObject({ event_id: eventId, channel: 'apprise-webhook', state: 'claimed' });
     expect(firstClaim[0]?.lease_token).toBeTruthy();
     expect(secondClaim).toEqual([]);
     expect(first.retryDelivery(firstClaim[0]!.id)).toBe(false);
@@ -468,16 +468,16 @@ describe('DatabaseService idempotent event enrichment', () => {
       source_event_id: 'thread-123:turn-1:completed',
       status: 'completed',
       error_code: null,
-    }, ['openclaw-qq', 'pushplus']);
+    }, ['openclaw-qq', 'apprise-webhook']);
     const qq = database.getDeliveriesForEvent(eventId).find((row) => row.channel === 'openclaw-qq')!;
-    const pushplus = database.getDeliveriesForEvent(eventId).find((row) => row.channel === 'pushplus')!;
+    const webhook = database.getDeliveriesForEvent(eventId).find((row) => row.channel === 'apprise-webhook')!;
 
     const first = database.ensureDeliveryReplyRoute(qq.id, 86_400_000);
     const second = database.ensureDeliveryReplyRoute(qq.id, 86_400_000);
 
     expect(first).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(second).toBe(first);
-    expect(database.ensureDeliveryReplyRoute(pushplus.id, 86_400_000)).toBeNull();
+    expect(database.ensureDeliveryReplyRoute(webhook.id, 86_400_000)).toBeNull();
     expect(database.listDeliveries(10).some((row) => 'reply_token' in row || 'reply_thread_id' in row)).toBe(false);
     expect(database.resolveReplyRoute(first!)).toMatchObject({
       delivery_id: qq.id,

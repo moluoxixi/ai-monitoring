@@ -3,6 +3,7 @@ import type { AppConfigService } from '../src/config/app-config.service';
 import type { ChannelsService } from '../src/channels/channels.service';
 import type { DatabaseService } from '../src/database/database.service';
 import type { DeliveryRow } from '../src/database/database.types';
+import { SUPPORTED_CHANNEL_IDS } from '../src/channels/supported-channels';
 import { DeliveryOutcomeUnknownError } from '../src/channels/channel-provider';
 import { DeliveryWorkerService, notificationContent, notificationMessage } from '../src/deliveries/delivery-worker.service';
 
@@ -371,7 +372,7 @@ describe('DeliveryWorkerService', () => {
   it('does not claim more than four in-flight deliveries', async () => {
     const resolvers: Array<() => void> = [];
     const send = vi.fn(() => new Promise<void>((resolve) => resolvers.push(resolve)));
-    const rows = Array.from({ length: 4 }, (_, index) => delivery(index + 1, `channel-${index + 1}`, index + 42));
+    const rows = SUPPORTED_CHANNEL_IDS.map((channel, index) => delivery(index + 1, channel, index + 42));
     const { service, claimDueDeliveries } = serviceFor(send, rows);
 
     service.processOnce();
@@ -385,7 +386,7 @@ describe('DeliveryWorkerService', () => {
       service.processOnce();
       expect(claimDueDeliveries).toHaveBeenCalledTimes(2);
     });
-    expect(claimDueDeliveries).toHaveBeenLastCalledWith(expect.any(String), 1, expect.any(Number));
+    expect(claimDueDeliveries).toHaveBeenLastCalledWith(expect.any(String), 1, expect.any(Number), true);
 
     resolvers.splice(0).forEach((resolve) => resolve());
     await service.onModuleDestroy();
@@ -445,7 +446,7 @@ describe('DeliveryWorkerService', () => {
     service.processOnce();
 
     await vi.waitFor(() => expect(markDelivery).toHaveBeenCalledWith(1, 'lease-1', expect.objectContaining({
-      state: 'dead',
+      state: 'unconfirmed',
       attempts: 1,
       lastError: 'QQ 消息可能已送达',
     })));

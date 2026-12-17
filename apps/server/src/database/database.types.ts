@@ -11,6 +11,7 @@ export interface NormalizedEvent {
 }
 
 export interface EventRow {
+  live?: boolean;
   id: number;
   source_event_id: string;
   source: string;

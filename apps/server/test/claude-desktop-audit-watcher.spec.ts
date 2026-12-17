@@ -385,6 +385,37 @@ describe('ClaudeDesktopTranscriptWatcher', () => {
     }
   });
 
+  it('keeps a pre-add rescan from replaying an offline terminal or suppressing an old failure', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'claude-desktop-rescan-'));
+    temporaryDirectories.push(directory);
+    const path = join(directory, 'old-session.jsonl');
+    const prompt = {
+      type: 'user', sessionId: 's', entrypoint: 'claude-desktop-3p',
+      message: { role: 'user', content: '进行中的任务' },
+    };
+    const answer = (id: string) => ({
+      type: 'assistant', sessionId: 's',
+      message: { id, role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: id }] },
+    });
+    writeFileSync(path, jsonLines(prompt, answer('offline'), prompt));
+    const { service, ingest, suppressProvisionalFailures } = serviceFor(directory);
+    service.onModuleInit();
+    try {
+      const reader = service as unknown as { syncTranscriptFile(path: string): void };
+      appendFileSync(path, jsonLines(answer('live')));
+      reader.syncTranscriptFile(path);
+      appendFileSync(path, jsonLines(answer('offline'), answer('live')));
+      reader.syncTranscriptFile(path);
+      expect(ingest).toHaveBeenCalledOnce();
+      expect(ingest).toHaveBeenCalledWith(expect.objectContaining({
+        metadata: expect.objectContaining({ session_id: 's', task_summary: '进行中的任务', turn_id: 'live' }),
+      }), [], 'live');
+      expect(suppressProvisionalFailures).not.toHaveBeenCalled();
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
   it('preserves a live terminal split across the startup snapshot boundary', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'claude-desktop-startup-partial-'));
     temporaryDirectories.push(directory);

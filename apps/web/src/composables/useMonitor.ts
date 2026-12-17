@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { monitorApi } from '../api/monitor'
 import { useDesktopIntegrations } from './useDesktopIntegrations'
+import { notificationChannels } from '../utils/notification-channels'
 import { DELIVERY_LIMIT, EVENT_LIMIT, withDeliveries } from '../utils/monitor-events'
 import type { ExtensionPayload, MonitorEvent, MonitorStats, NotificationSettings } from '../types/monitor'
 
@@ -30,17 +31,36 @@ export const useMonitor = () => {
   let active: Promise<void> | undefined
   let queued = false
   let eventHistoryInitialized = false
-  const seenEventIds = new Set<number>()
+  let highestEventId = 0
 
   const extensions = computed(() => extensionPayload.value.extensions)
-  const channels = computed(() => extensionPayload.value.channels)
+  const channels = computed(() => notificationChannels(extensionPayload.value.channels))
   const checkingChannels = ref(false)
   const channelError = ref('')
   let channelRevision = 0
   let channelRequestActive = false
+  let reconnectTimer: number | undefined
+  let retryDelay = 3_500
+
+  const scheduleReconnect = () => {
+    if (disposed || channelRequestActive || reconnectTimer !== undefined) return
+    if (!channels.value.some(item => item.bound && item.reconnecting)) {
+      retryDelay = 3_500
+      return
+    }
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = undefined
+      if (!disposed && !channelRequestActive && channels.value.some(item => item.reconnecting)) {
+        void readChannels(false)
+      }
+    }, retryDelay)
+    retryDelay = Math.min(retryDelay * 2, 30_000)
+  }
 
   const readChannels = async (force: boolean) => {
     if (disposed) return
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = undefined
     const revision = ++channelRevision
     channelRequestActive = true
     // Only explicit checks lock the channel controls. A cold-start probe can
@@ -57,6 +77,7 @@ export const useMonitor = () => {
       if (!disposed && revision === channelRevision) {
         checkingChannels.value = false
         channelRequestActive = false
+        scheduleReconnect()
       }
     }
   }
@@ -102,16 +123,15 @@ export const useMonitor = () => {
       stats.value = nextStats
       const enrichedEvents = withDeliveries(nextEvents, nextDeliveries)
       const visible = new Set(nextExtensions.visibleExtensions)
+      // IDs increase monotonically. A page change or a delayed history row
+      // must never generate a new native notification, even after long runs.
+      const next = new Set<number>()
       for (const event of enrichedEvents) {
-        if (eventHistoryInitialized && !seenEventIds.has(event.id) && visible.has(event.client)) {
-          void desktop.notifyTerminalEvent(event)
-        }
-        seenEventIds.add(event.id)
+        if (eventHistoryInitialized && event.live === true && event.id > highestEventId
+          && !next.has(event.id) && visible.has(event.client)) void desktop.notifyTerminalEvent(event)
+        next.add(event.id)
       }
-      if (seenEventIds.size > 1000) {
-        seenEventIds.clear()
-        enrichedEvents.forEach(event => seenEventIds.add(event.id))
-      }
+      highestEventId = Math.max(highestEventId, ...next)
       eventHistoryInitialized = true
       events.value = enrichedEvents
       if (revision === channelRevision) {
@@ -125,6 +145,7 @@ export const useMonitor = () => {
       } else {
         extensionPayload.value = { ...nextExtensions, channels: channels.value }
       }
+      scheduleReconnect()
       notificationSettings.value = nextNotificationSettings
       error.value = ''
     } catch (reason) {
@@ -189,6 +210,7 @@ export const useMonitor = () => {
   })
   onBeforeUnmount(() => {
     disposed = true
+    window.clearTimeout(reconnectTimer)
     globalThis.document?.removeEventListener('visibilitychange', scheduleDiscovery)
     window.clearTimeout(discoveryTimer)
     window.clearInterval(poll)

@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { AppConfigService } from '../config/app-config.service';
+import { isSupportedChannel, OPENCLAW_QQ, SUPPORTED_CHANNEL_IDS } from '../channels/supported-channels';
 import { codexTerminalKeys } from '../events/codex-terminal-identity';
 import { ExtensionsService } from '../extensions/extensions.service';
 import type {
@@ -57,6 +58,10 @@ const replyContinuationId = (client: string, metadata: Record<string, unknown>):
 @Injectable()
 export class DatabaseService implements OnModuleDestroy {
   private readonly db: Database.Database;
+  // Take the boundary before any producers start. Never use second-resolution
+  // timestamps or file mtimes to decide whether an old queue row may be sent.
+  private readonly priorDeliveryId: number;
+  private readonly priorEventId: number;
 
   constructor(
     config: AppConfigService,
@@ -68,6 +73,8 @@ export class DatabaseService implements OnModuleDestroy {
     this.db.pragma('foreign_keys = ON');
     this.db.function('ai_client_key', (value: unknown) => this.extensions.resolve(typeof value === 'string' ? value : null));
     this.initialize();
+    this.priorDeliveryId = this.db.prepare('SELECT COALESCE(MAX(id), 0) FROM deliveries').pluck().get() as number;
+    this.priorEventId = this.db.prepare('SELECT COALESCE(MAX(id), 0) FROM events').pluck().get() as number;
     this.backfillQoderCliReplyRoutes(config.replyRouteTtlMs);
   }
 
@@ -80,19 +87,6 @@ export class DatabaseService implements OnModuleDestroy {
       SELECT signature, identity, offset, baseline, digest, size, mtime
       FROM session_file_cursors WHERE client = ? AND file = ?
     `).get(client, file) as SessionFileCursor | undefined;
-  }
-
-  // Even an empty directory has an initial scan. Record it separately so a
-  // new file found after a restart can be distinguished from old history.
-  hasSessionBaseline(client: string, signature: string): boolean {
-    return Boolean(this.db.prepare(
-      'SELECT 1 FROM session_source_baselines WHERE client = ? AND signature = ?',
-    ).get(client, signature));
-  }
-
-  finishSessionBaseline(client: string, signature: string): void {
-    this.db.prepare('INSERT OR REPLACE INTO session_source_baselines (client, signature) VALUES (?, ?)')
-      .run(client, signature);
   }
 
   /** Baselines, event inserts, outbox rows and cursor advancement share one transaction.
@@ -172,16 +166,9 @@ export class DatabaseService implements OnModuleDestroy {
             existing.id,
           );
         }
-        // A later answer or replay must not forward a previously local event
-        // when the source's subscriptions have since changed.
-        if (event.source === 'custom-session' || aliases) return [existing.id, false, 0];
-        const delivery = this.db.prepare(
-          'INSERT OR IGNORE INTO deliveries (event_id, channel, next_attempt_at) VALUES (?, ?, ?)',
-        );
-        const deliveryAt = new Date(Date.now() + Math.max(0, deliveryDelayMs)).toISOString().replace(/\.\d{3}Z$/, '+00:00');
-        let deliveriesAdded = 0;
-        for (const channel of channels) deliveriesAdded += delivery.run(existing.id, channel, deliveryAt).changes;
-        return [existing.id, false, deliveriesAdded];
+        // All producers may enrich a prior event. A new recipient never
+        // inherits a delivery for a result that already exists.
+        return [existing.id, false, 0];
       }
 
       const createdAt = utcNow();
@@ -210,7 +197,9 @@ export class DatabaseService implements OnModuleDestroy {
       );
       const deliveryAt = new Date(Date.now() + Math.max(0, deliveryDelayMs)).toISOString().replace(/\.\d{3}Z$/, '+00:00');
       let deliveriesAdded = 0;
-      for (const channel of channels) deliveriesAdded += delivery.run(eventId, channel, deliveryAt).changes;
+      for (const channel of channels) {
+        if (isSupportedChannel(channel)) deliveriesAdded += delivery.run(eventId, channel, deliveryAt).changes;
+      }
       return [eventId, true, deliveriesAdded];
     })();
   }
@@ -222,6 +211,7 @@ export class DatabaseService implements OnModuleDestroy {
   }
 
   releaseDeliveries(eventId: number): void {
+    if (eventId <= this.priorEventId) return;
     this.db.prepare(`
       UPDATE deliveries SET next_attempt_at = ? WHERE event_id = ? AND state = 'pending'
     `).run(utcNow(), eventId);
@@ -252,6 +242,14 @@ export class DatabaseService implements OnModuleDestroy {
     return row ? this.eventRow(row) : null;
   }
 
+  /** Resolve a single history page through the unique producer index, without scanning the event log. */
+  eventsBySourceIds(ids: string[]): EventRow[] {
+    if (!ids.length) return [];
+    const rows = this.db.prepare(`SELECT * FROM events WHERE source_event_id IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids) as Record<string, unknown>[];
+    return rows.map(row => this.eventRow(row, true));
+  }
+
   /**
    * Cancel notification attempts for a recoverable failure when the same
    * client/session starts a follow-up turn. The event remains in history for
@@ -264,14 +262,14 @@ export class DatabaseService implements OnModuleDestroy {
       const rows = this.db.prepare(`
         SELECT e.id, e.metadata_json
         FROM events e
-        WHERE e.client = ?
+        WHERE e.id > ? AND e.client = ?
           AND e.status = 'failed'
           AND json_extract(e.metadata_json, '$.notification_state') = 'provisional'
           AND (
             json_extract(e.metadata_json, '$.session_id') = ?
             OR json_extract(e.metadata_json, '$.thread_id') = ?
           )
-      `).all(client, normalizedSessionId, normalizedSessionId) as Array<{ id: number; metadata_json: string }>;
+      `).all(this.priorEventId, client, normalizedSessionId, normalizedSessionId) as Array<{ id: number; metadata_json: string }>;
       if (!rows.length) return 0;
       const markDeliveries = this.db.prepare(`
         UPDATE deliveries
@@ -297,6 +295,7 @@ export class DatabaseService implements OnModuleDestroy {
    * stale worker to mark the row sent afterwards.
    */
   isClaimedDeliveryActive(id: number, leaseToken: string): boolean {
+    if (id <= this.priorDeliveryId) return false;
     const row = this.db.prepare(`
       SELECT 1 AS active
       FROM deliveries
@@ -321,10 +320,10 @@ export class DatabaseService implements OnModuleDestroy {
   cancelPendingChannelDeliveries(channel: string): number {
     return this.db.prepare(`
       UPDATE deliveries
-      SET state = 'dead', last_error = '通道已解绑或更换账号，已停止自动投递',
+      SET state = 'archived', last_error = '通道已解绑或更换账号，已停止自动投递',
           lease_token = NULL, lease_expires_at = NULL
-      WHERE channel = ? AND state IN ('pending', 'retrying', 'claimed')
-    `).run(channel).changes;
+      WHERE channel = ? AND id > ? AND state IN ('pending', 'retrying', 'claimed', 'dead')
+    `).run(channel, this.priorDeliveryId).changes;
   }
 
   listDeliveries(limit = 100, client?: string): DeliveryRow[] {
@@ -368,19 +367,33 @@ export class DatabaseService implements OnModuleDestroy {
       retrying: 0,
       sent: 0,
       dead: 0,
+      archived: 0,
+      unconfirmed: 0,
     };
     const eventRows = this.db.prepare('SELECT status, COUNT(*) AS count FROM events GROUP BY status').all() as Array<{ status: string; count: number }>;
     for (const row of eventRows) {
       result[row.status] = row.count;
       result.events = (result.events ?? 0) + row.count;
     }
-    const deliveryRows = this.db.prepare('SELECT state, COUNT(*) AS count FROM deliveries GROUP BY state').all() as Array<{ state: string; count: number }>;
+    const deliveryRows = this.db.prepare(`
+      SELECT CASE WHEN id <= ? AND state IN ('pending','claimed','retrying') THEN 'archived' ELSE state END AS state,
+             COUNT(*) AS count FROM deliveries GROUP BY 1
+    `).all(this.priorDeliveryId) as Array<{ state: string; count: number }>;
     for (const row of deliveryRows) result[row.state] = row.count;
     return result;
   }
 
-  claimDueDeliveries(now: string, limit = 20, leaseMs = 60_000): DeliveryRow[] {
+  hasDueQq(now: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM deliveries WHERE id > ? AND channel = ? AND
+      ((state IN ('pending', 'retrying') AND next_attempt_at <= ?) OR (state = 'claimed' AND lease_expires_at <= ?))
+      LIMIT 1
+    `).get(this.priorDeliveryId, OPENCLAW_QQ, now, now));
+  }
+
+  claimDueDeliveries(now: string, limit = 20, leaseMs = 60_000, allowQq = true): DeliveryRow[] {
     return this.db.transaction(() => {
+      const eligible = SUPPORTED_CHANNEL_IDS.filter((id) => allowQq || id !== OPENCLAW_QQ);
       const safeLimit = this.limit(limit);
       const token = randomUUID();
       const leaseExpiresAt = new Date(Date.parse(now) + Math.max(1_000, leaseMs))
@@ -390,13 +403,14 @@ export class DatabaseService implements OnModuleDestroy {
         SET state = 'claimed', lease_token = ?, lease_expires_at = ?
         WHERE id IN (
           SELECT id FROM deliveries
-          WHERE ((state IN ('pending', 'retrying') AND next_attempt_at <= ?)
+          WHERE id > ? AND channel IN (${eligible.map(() => '?').join(',')})
+            AND ((state IN ('pending', 'retrying') AND next_attempt_at <= ?)
              OR (state = 'claimed' AND lease_expires_at <= ?))
           ORDER BY id LIMIT ?
         )
         AND ((state IN ('pending', 'retrying') AND next_attempt_at <= ?)
           OR (state = 'claimed' AND lease_expires_at <= ?))
-      `).run(token, leaseExpiresAt, now, now, safeLimit, now, now);
+      `).run(token, leaseExpiresAt, this.priorDeliveryId, ...eligible, now, now, safeLimit, now, now);
       const rows = this.db.prepare(`
         SELECT d.*, e.source, e.client, e.kind, e.status, e.title, e.message, e.error_code,
                e.metadata_json, e.answer_text, e.created_at AS event_created_at
@@ -409,6 +423,7 @@ export class DatabaseService implements OnModuleDestroy {
   }
 
   renewClaimedDelivery(id: number, leaseToken: string, now: string, leaseMs = 60_000): boolean {
+    if (id <= this.priorDeliveryId) return false;
     const leaseExpiresAt = new Date(Date.parse(now) + Math.max(1_000, leaseMs))
       .toISOString().replace(/\.\d{3}Z$/, '+00:00');
     const result = this.db.prepare(`
@@ -423,6 +438,7 @@ export class DatabaseService implements OnModuleDestroy {
     leaseToken: string,
     update: { state: string; attempts: number; nextAttemptAt: string; lastError?: string | null; sentAt?: string | null },
   ): boolean {
+    if (id <= this.priorDeliveryId) return false;
     const result = this.db.prepare(`
       UPDATE deliveries
       SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, sent_at = ?,
@@ -444,8 +460,10 @@ export class DatabaseService implements OnModuleDestroy {
     const result = this.db.prepare(`
       UPDATE deliveries SET state = 'pending', attempts = 0, next_attempt_at = ?, last_error = NULL, sent_at = NULL,
         lease_token = NULL, lease_expires_at = NULL
-      WHERE id = ? AND state != 'claimed'
-    `).run(utcNow(), id);
+      WHERE id = ? AND id > ? AND state IN ('dead','retrying')
+        AND channel IN (${SUPPORTED_CHANNEL_IDS.map(() => '?').join(',')})
+        AND COALESCE(last_error, '') != 'superseded by a follow-up turn'
+    `).run(utcNow(), id, this.priorDeliveryId, ...SUPPORTED_CHANNEL_IDS);
     return result.changes > 0;
   }
 
@@ -689,6 +707,7 @@ export class DatabaseService implements OnModuleDestroy {
     const { metadata_json, answer_text, ...rest } = row;
     return {
       ...rest,
+      live: Number(rest.id) > this.priorEventId,
       client: typeof rest.client === 'string' ? this.extensions.resolve(rest.client) : rest.client,
       ...(includeAnswerText && typeof answer_text === 'string' && answer_text ? { answer_text } : {}),
       metadata: parseMetadata(metadata_json),
@@ -701,6 +720,8 @@ export class DatabaseService implements OnModuleDestroy {
     return {
       ...rest,
       client,
+      ...(Number(rest.id) <= this.priorDeliveryId && ['pending','claimed','retrying'].includes(String(rest.state))
+        ? { state: 'archived', lease_token: null, lease_expires_at: null } : {}),
       ...(includeAnswerText && client.startsWith('custom-') ? { client_label: this.extensions.get(client).label } : {}),
       ...(includeAnswerText && typeof answer_text === 'string' && answer_text ? { answer_text } : {}),
       ...(includeAnswerText ? {

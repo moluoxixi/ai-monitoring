@@ -6,6 +6,7 @@ import { AppConfigService } from '../src/config/app-config.service';
 
 const keys = [
   'AIMONITOR_RESOURCE_ROOT',
+  'AIMONITOR_DESKTOP_PICKER',
   'AIMONITOR_PROJECT_ROOT',
   'AIMONITOR_DATA_ROOT',
   'AIMONITOR_DB_PATH',
@@ -35,6 +36,23 @@ describe('AppConfigService desktop paths', () => {
     for (const key of keys) previous.set(key, process.env[key]);
     for (const [key, value] of Object.entries(values)) process.env[key] = value;
   };
+
+  it('accepts the current desktop launch only, rejecting stale, future and standalone startup arguments', () => {
+    const argv = process.argv;
+    const now = Date.now();
+    try {
+      setEnv({ AIMONITOR_DESKTOP_PICKER: '1' });
+      for (const start of [now - 30_000, now - 300_000, now + 60_000]) {
+        process.argv = ['node', 'main.js', `--desktop-started-at-ms=${start}`];
+        expect(new AppConfigService().desktopStartedAt).toBe(start === now - 30_000 ? start : undefined);
+      }
+      process.argv = ['node', 'main.js', `--desktop-started-at-ms=${now}`];
+      process.env.AIMONITOR_DESKTOP_PICKER = '0';
+      expect(new AppConfigService().desktopStartedAt).toBeUndefined();
+    } finally {
+      process.argv = argv;
+    }
+  });
 
   it('keeps resources read-only and resolves runtime files under dataRoot', () => {
     const resourceRoot = mkdtempSync(join(tmpdir(), 'ai-monitor-resources-'));

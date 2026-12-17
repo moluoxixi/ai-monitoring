@@ -36,7 +36,7 @@ const cases = [100, 10000];
 
 function pipeline(root) {
   const config = {
-    codexSessionsPath: join(root, 'sessions'), codexBackfillMinutes: 120, answerCaptureGraceMs: 1500,
+    codexSessionsPath: join(root, 'sessions'), answerCaptureGraceMs: 1500,
     dbPath: join(root, 'monitor.db'), userSettingsPath: join(root, 'settings.json'),
   };
   const extensions = new ExtensionsService();

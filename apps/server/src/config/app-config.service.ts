@@ -7,8 +7,19 @@ const numberValue = (value: string | undefined, fallback: number): number => {
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
+// Tauri passes this once, before the first watcher starts. Do not persist it
+// in settings or .env. Discard stale values outside the desktop startup budget
+// (180 s plugin bootstrap plus 20 s for the local service).
+const desktopLaunchTime = (): number | undefined => {
+  if (process.env.AIMONITOR_DESKTOP_PICKER !== '1') return undefined;
+  const value = Number(/^--desktop-started-at-ms=(\d+)$/.exec(process.argv[2] || '')?.[1]);
+  const now = Date.now();
+  return Number.isSafeInteger(value) && value <= now && now - value <= 200_000 ? value : undefined;
+};
+
 @Injectable()
 export class AppConfigService {
+  readonly desktopStartedAt = desktopLaunchTime();
   /** Read-only application files (scripts, hooks and built frontend assets). */
   readonly resourceRoot = resolve(
     process.env.AIMONITOR_RESOURCE_ROOT?.trim() || process.env.AIMONITOR_PROJECT_ROOT?.trim() || resolve(__dirname, '../../../..'),
@@ -24,9 +35,6 @@ export class AppConfigService {
   readonly dbPath = this.dataPath(process.env.AIMONITOR_DB_PATH || 'monitor.db');
   readonly openClawBindingsPath = this.dataPath(
     process.env.AIMONITOR_OPENCLAW_BINDINGS_PATH || 'openclaw-channels.json',
-  );
-  readonly pushPlusBindingPath = this.dataPath(
-    process.env.AIMONITOR_PUSHPLUS_BINDING_PATH || 'pushplus-binding.json',
   );
   readonly appriseChannelsPath = this.dataPath(
     process.env.AIMONITOR_APPRISE_CHANNELS_PATH || 'apprise-channels.json',
@@ -77,7 +85,6 @@ export class AppConfigService {
     process.env.AIMONITOR_HERMES_DESKTOP_LOG_PATH?.trim()
       || join(this.applicationSupportPath, 'hermes', 'logs', 'desktop.log'),
   );
-  readonly codexBackfillMinutes = numberValue(process.env.AIMONITOR_CODEX_BACKFILL_MINUTES, 120);
   readonly ingestToken = process.env.AIMONITOR_INGEST_TOKEN || '';
   readonly replyToken = process.env.AIMONITOR_REPLY_TOKEN?.trim() || this.ingestToken;
   readonly replyRouteTtlMs = Math.max(
@@ -111,10 +118,6 @@ export class AppConfigService {
     60_000,
     numberValue(process.env.AIMONITOR_QODER_REPLY_TURN_TIMEOUT_MS, 12 * 60 * 60_000),
   );
-  readonly appriseUrls = (process.env.AIMONITOR_APPRISE_URLS || '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
   readonly retryBaseSeconds = numberValue(process.env.AIMONITOR_RETRY_BASE_SECONDS, 5);
   readonly retryMaxSeconds = numberValue(process.env.AIMONITOR_RETRY_MAX_SECONDS, 3600);
   readonly webDistPath = resolve(

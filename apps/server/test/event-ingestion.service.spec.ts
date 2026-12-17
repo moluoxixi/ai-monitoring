@@ -19,6 +19,20 @@ const serviceFor = (insertEvent = vi.fn(() => [7, true, 1])) => ({
 });
 
 describe('EventIngestionService', () => {
+  it('keeps Codex collaborator control traffic out of the outbox but preserves a mixed user request', () => {
+    const setup = serviceFor();
+    const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
+    const receipt = '<subagent_notification>completed</subagent_notification>';
+    service.ingest(event({ task_summary: receipt }), ['openclaw-qq']);
+    expect(setup.insertEvent).toHaveBeenLastCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ notification_state: 'diagnostic', terminal: false }),
+    }), [], 1500);
+    service.ingest(event({ task_summary: receipt + '\n修复登录' }), ['openclaw-qq']);
+    expect(setup.insertEvent).toHaveBeenLastCalledWith(expect.objectContaining({
+      metadata: { task_summary: '修复登录' },
+    }), ['openclaw-qq'], 1500);
+  });
+
   it('coalesces inserts into an anonymous refresh signal and ignores duplicates', async () => {
     vi.useFakeTimers();
     try {
@@ -44,10 +58,10 @@ describe('EventIngestionService', () => {
     const setup = serviceFor();
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
 
-    expect(service.ingest(event(), ['pushplus'], 'answer\nAuthorization: Bearer secret-token')).toEqual([7, true]);
+    expect(service.ingest(event(), ['apprise-webhook'], 'answer\nAuthorization: Bearer secret-token')).toEqual([7, true]);
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({
       metadata: { answer_text: 'answer\nAuthorization: <redacted>' },
-    }), ['pushplus'], 1_500);
+    }), ['apprise-webhook'], 1_500);
     expect(setup.markMonitorVerified).toHaveBeenCalledWith('codex-cli', 'codex');
   });
 
@@ -70,7 +84,7 @@ describe('EventIngestionService', () => {
       ...event({ task_summary: '<heartbeat>internal prompt</heartbeat>' }),
       source: 'codex-session',
       client: 'codex-desktop',
-    }, ['pushplus'], [
+    }, ['apprise-webhook'], [
       '<heartbeat>',
       '<automation_id>vite-cli</automation_id>',
       '<decision>NOTIFY</decision>',
@@ -87,7 +101,7 @@ describe('EventIngestionService', () => {
         automation_decision: 'NOTIFY',
         answer_text: 'Publish succeeded.',
       },
-    }), ['pushplus'], 1_500);
+    }), ['apprise-webhook'], 1_500);
   });
 
   it('keeps quiet heartbeat checks in history without creating notifications', () => {
@@ -98,7 +112,7 @@ describe('EventIngestionService', () => {
       ...event(),
       source: 'codex-session',
       client: 'codex-desktop',
-    }, ['pushplus'], '<heartbeat><automation_id>vite-cli</automation_id><decision>DONT_NOTIFY</decision><message>Still running.</message></heartbeat>');
+    }, ['apprise-webhook'], '<heartbeat><automation_id>vite-cli</automation_id><decision>DONT_NOTIFY</decision><message>Still running.</message></heartbeat>');
 
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({
       title: 'vite-cli 状态检查',
@@ -116,13 +130,13 @@ describe('EventIngestionService', () => {
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
     const answer = '<heartbeat><automation_id>vite-cli</automation_id><decision>DONT_NOTIFY</decision><message>Ordinary answer.</message></heartbeat>';
 
-    service.ingest(event(), ['pushplus'], answer);
+    service.ingest(event(), ['apprise-webhook'], answer);
 
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({
       title: 'done',
       message: 'task',
       metadata: { answer_text: answer },
-    }), ['pushplus'], 1_500);
+    }), ['apprise-webhook'], 1_500);
   });
 
   it('does not persist an answer attached to a failed event', () => {
@@ -138,9 +152,9 @@ describe('EventIngestionService', () => {
     const setup = serviceFor(vi.fn(() => [7, true, 1]));
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
 
-    service.ingest({ ...event(), status: 'interrupted' }, ['pushplus'], 'ignored answer');
+    service.ingest({ ...event(), status: 'interrupted' }, ['apprise-webhook'], 'ignored answer');
 
-    expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({ metadata: {} }), ['pushplus'], 0);
+    expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({ metadata: {} }), ['apprise-webhook'], 0);
   });
 
   it('holds recoverable provider failures until a follow-up can supersede them', () => {
@@ -151,18 +165,18 @@ describe('EventIngestionService', () => {
       ...event({ session_id: 'session', failure_message: 'stream disconnected before completion' }),
       status: 'failed',
       message: 'stream disconnected before completion',
-    }, ['pushplus']);
+    }, ['apprise-webhook']);
 
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ notification_state: 'provisional' }),
-    }), ['pushplus'], 600_000);
+    }), ['apprise-webhook'], 600_000);
   });
 
   it('does not create deliveries for tool-level diagnostics', () => {
     const setup = serviceFor(vi.fn(() => [7, true, 0]));
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, { markMonitorVerified: setup.markMonitorVerified } as never);
 
-    service.ingest({ ...event(), status: 'tool_failed', metadata: { session_id: 'session' } }, ['pushplus']);
+    service.ingest({ ...event(), status: 'tool_failed', metadata: { session_id: 'session' } }, ['apprise-webhook']);
 
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ notification_state: 'diagnostic' }),
@@ -227,7 +241,7 @@ describe('EventIngestionService', () => {
     };
     const service = new EventIngestionService(setup.database, setup.config, setup.extensions, settings as never, scanner as never);
 
-    service.ingest({ ...event(), source: 'claude', client: 'claude-cli' }, ['qq', 'pushplus']);
+    service.ingest({ ...event(), source: 'claude', client: 'claude-cli' }, ['openclaw-qq', 'apprise-webhook']);
 
     expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({ client: 'claude-cli' }), [], 1_500);
   });

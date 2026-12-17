@@ -159,6 +159,7 @@ impl Gateway {
         ]);
     }
 
+    #[cfg(test)]
     pub fn configure_health(&self, command: &mut Command) {
         self.configure_client(command);
         command
@@ -168,6 +169,7 @@ impl Gateway {
             .args(["gateway", "health", "--json", "--timeout", "5000"]);
     }
 
+    #[cfg(test)]
     pub fn healthy(output: &std::process::Output) -> bool {
         output.status.success()
             && serde_json::from_slice::<serde_json::Value>(&output.stdout)

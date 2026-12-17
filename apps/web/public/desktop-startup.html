@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI Monitor</title>
+    <style>
+      :root { color-scheme: light dark; --bg: #f8fbf9; --ink: #17362d; --muted: #49655c; --accent: #147654; --track: #d8e8e1 }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #080d0c; --ink: #e6f6ef; --muted: #96b4aa; --accent: #59d7a5; --track: #233932 }
+      }
+      body { display: grid; place-items: center; min-height: 100vh; margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.65 system-ui, sans-serif }
+      main { width: min(86vw, 420px); text-align: center; overflow-wrap: anywhere }
+      h1 { margin: 12px 0 24px; font-size: 26px; font-weight: 600; letter-spacing: -.6px }
+      p { margin: 8px 0 }
+      #timer, #tip { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums }
+      #tip { min-height: 3.3em }
+      .track { width: 192px; height: 3px; margin: 12px auto; background: var(--track); overflow: hidden; border-radius: 2px }
+      .track::before { content: ""; display: block; width: 40%; height: 100%; background: var(--accent); animation: sweep 1.5s ease-in-out infinite alternate }
+      @keyframes sweep { to { transform: translateX(150%) } }
+      @media (prefers-reduced-motion: reduce) { .track::before { animation: none; width: 100% } }
+      button { padding: 9px 22px; border: 0; border-radius: 8px; background: var(--accent); color: var(--bg); cursor: pointer; font: inherit }
+    </style>
+  </head>
+  <body>
+    <main>
+      <img alt="" width="64" height="64" src="./favicon.svg">
+      <h1>AI Monitor</h1>
+      <p id="stage" role="status">正在检查本地服务</p>
+      <div class="track" aria-hidden="true"></div>
+      <p id="timer"></p>
+      <p id="tip"></p>
+      <button hidden type="button">重新启动</button>
+    </main>
+    <script>
+      const started = Date.now()
+      const timer = document.getElementById('timer')
+      const tip = document.getElementById('tip')
+      const retry = document.querySelector('button')
+      const interval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - started) / 1000)
+        timer.textContent = '已等待 ' + elapsed + ' 秒'
+        if (elapsed >= 60) tip.textContent = '启动时间较长。可在用户数据目录的 desktop-startup.log 查看启动记录。'
+        else if (elapsed >= 8) tip.textContent = '首次启动或更新插件可能需要一些时间。'
+      }, 1000)
+      retry.onclick = () => location.reload()
+      window.updateStartup = (message, failed) => {
+        document.getElementById('stage').textContent = message
+        if (!failed) return
+        clearInterval(interval)
+        document.querySelector('.track').hidden = true
+        timer.hidden = true
+        tip.textContent = '请检查用户数据目录中的 desktop-startup.log，然后重试。'
+        retry.hidden = false
+        retry.focus()
+      }
+    </script>
+  </body>
+</html>

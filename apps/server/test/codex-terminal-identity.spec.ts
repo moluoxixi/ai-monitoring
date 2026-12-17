@@ -41,14 +41,14 @@ describe('Codex CLI file and HTTP terminals', () => {
     const file = watcher();
     const events = { file: file.event!, notify: normalizeEvent(notify), proxy: normalizeEvent(proxy) };
     const results = order.map((key, i) => ingestion.ingest(
-      events[key], i ? ['pushplus', 'openclaw-qq'] : ['pushplus'], key === 'file' ? file.answerSource : undefined,
+      events[key], i ? ['apprise-webhook', 'openclaw-qq'] : ['apprise-webhook'], key === 'file' ? file.answerSource : undefined,
     ));
     expect(results).toEqual([[1, true], [1, false], [1, false]]);
     expect(database.getEvent(1, true)).toMatchObject({
       source_event_id: notify.event_id, answer_text: 'final answer',
       metadata: { task_summary: 'question', timing: { completed_at: '2026-10-02T00:00:00.000Z' } },
     });
-    expect(database.getDeliveriesForEvent(1).map(row => row.channel)).toEqual(['pushplus']);
+    expect(database.getDeliveriesForEvent(1).map(row => row.channel)).toEqual(['apprise-webhook']);
   });
 
   it.each(['interrupted', 'failed'])('joins only matching %s statuses from App Server', status => {
@@ -59,7 +59,7 @@ describe('Codex CLI file and HTTP terminals', () => {
     }, 'thread1', '', false, '', 'codex-cli');
     const protocol = normalizeEvent({ ...proxy, status, kind: status, event_id: `thread1:turn1:turn1:${status}` });
     expect(ingestion.ingest(protocol, [])).toEqual([1, true]);
-    expect(ingestion.ingest(file.event!, ['pushplus'])).toEqual([1, false]);
+    expect(ingestion.ingest(file.event!, ['apprise-webhook'])).toEqual([1, false]);
     expect(database.getDeliveriesForEvent(1)).toEqual([]);
     expect(ingestion.ingest(normalizeEvent(notify), [])).toEqual([2, true]);
   });

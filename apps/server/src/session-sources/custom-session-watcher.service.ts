@@ -9,7 +9,8 @@ import { ChannelsService } from '../channels/channels.service';
 import { DatabaseService, type SessionFileCursor } from '../database/database.service';
 import { EventIngestionService } from '../events/event-ingestion.service';
 import { scopedSourceEventId } from '../events/event-normalizer';
-import { openSessionFile, verifySessionFile } from './safe-file';
+import { openSessionFile, readSessionFileSync, verifySessionFile } from './safe-file';
+import { visitSessionFiles } from './session-files';
 import { matchesFile, matchCustom, snapshotRows } from './session-rule';
 import type { SessionSource } from './session-source.types';
 import { SessionSourcesService } from './session-sources.service';
@@ -19,6 +20,8 @@ const MAX_LINE = 2 * 1024 * 1024;
 const MAX_SNAPSHOT = 4 * 1024 * 1024;
 const digest = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 const identity = (s: Stats): string => `${s.dev}:${s.ino}:${s.birthtimeMs}`;
+const terminalId = (id: string, session: string, turn: string): string =>
+  scopedSourceEventId('custom-session', id, JSON.stringify([session, turn]));
 const signature = ({ rule, baselineAt }: SessionSource): string => {
   const { root, format, pattern, fields, completion, records, where } = rule;
   return digest(JSON.stringify([baselineAt, root, format, pattern, records, fields?.sessionId, fields?.turnId,
@@ -28,10 +31,15 @@ const signature = ({ rule, baselineAt }: SessionSource): string => {
 interface Reader {
   source: SessionSource;
   signature: string;
-  seeding: boolean;
+  startup: Map<string, Baseline>;
   files: Map<string, Job>;
   initial: Set<Job>;
   waiters: Set<() => void>;
+}
+interface Baseline {
+  identity: string;
+  size: number;
+  snapshot?: { digest: string; matches: Match[] };
 }
 interface Root {
   watcher: FSWatcher;
@@ -42,22 +50,22 @@ interface Job {
   reader: Reader;
   path: string;
   key: string;
-  baseline: number;
+  startup?: Baseline;
   observed?: string;
   running?: boolean;
   again?: boolean;
   retries: number;
   retry?: NodeJS.Timeout;
 }
-interface Match {
+type Match = { key: string; history: true; hasAnswer: false } | {
   key: string;
-  history: boolean;
+  history: false;
   hasAnswer: boolean;
   session: string;
   turn: string;
   answer?: string;
   eventId: string;
-}
+};
 
 const read = async (file: FileHandle, start: number, length: number): Promise<Buffer> => {
   const bytes = Buffer.allocUnsafe(length);
@@ -182,15 +190,6 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   private settle(reader: Reader, job?: Job): void {
     if (job) reader.initial.delete(job);
     if (reader.initial.size) return;
-    const root = this.roots.get(reader.source.rule.root);
-    if (reader.seeding && root?.ready && root.readers.includes(reader)) {
-      try {
-        this.database.finishSessionBaseline(reader.source.id, reader.signature);
-        reader.seeding = false;
-      } catch {
-        this.sources.report(reader.source.id, { diagnostic: '无法保存扫描进度，请检查数据目录' });
-      }
-    }
     for (const wake of reader.waiters) wake();
   }
 
@@ -204,25 +203,34 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
 
   private refresh(): void {
     const next = new Map<string, Reader[]>();
+    const added = new Set<Reader>();
     for (const source of this.sources.list()) {
       if (!source.enabled || source.rule.preset !== 'custom') continue;
       const readers = next.get(source.rule.root) ?? [];
-      readers.push({ source, signature: signature(source), seeding: false, files: new Map(), initial: new Set(), waiters: new Set() });
+      const key = signature(source);
+      let reader = this.roots.get(source.rule.root)?.readers
+        .find(item => item.source.id === source.id && item.signature === key);
+      if (reader) reader.source = source;
+      else {
+        reader = { source, signature: key, startup: new Map(), files: new Map(), initial: new Set(), waiters: new Set() };
+        added.add(reader);
+      }
+      readers.push(reader);
       next.set(source.rule.root, readers);
     }
     for (const [path, root] of this.roots) {
       const readers = next.get(path);
       // Editing only a label or notification preference preserves both cursor and open watcher.
-      if (readers && readers.length === root.readers.length && readers.every((reader, i) =>
-        root.readers[i]?.source.id === reader.source.id && root.readers[i]?.signature === reader.signature)) {
-        readers.forEach((reader, i) => { root.readers[i]!.source = reader.source; });
+      if (readers && readers.length === root.readers.length && readers.every((reader, i) => root.readers[i] === reader)) {
         next.delete(path);
         continue;
       }
-      this.stop(root);
+      // A sibling rule may change Chokidar's depth or filter. Preserve the
+      // boundary and in-flight work of readers that are still enabled.
+      this.stop(root, readers);
       this.roots.delete(path);
     }
-    for (const [path, readers] of next) this.start(path, readers);
+    for (const [path, readers] of next) this.start(path, readers, added);
     if (!this.roots.size) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -234,17 +242,24 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
     }
   }
 
-  private start(path: string, readers: Reader[]): void {
-    for (const reader of readers) {
-      reader.seeding = !this.database.hasSessionBaseline(reader.source.id, reader.signature);
-    }
+  private start(path: string, readers: Reader[], added: Set<Reader>): void {
     const recursive = readers.some(({ source }) => source.rule.pattern.startsWith('**/'));
+    const accepts = (name: string) => readers.some(({ source }) => matchesFile(source.rule, relative(path, name)));
+    const fresh = readers.filter(reader => added.has(reader));
+    // Every binding, including a restart with valid SQLite cursors, starts at
+    // the files as they are now. An append before Chokidar is ready is live.
+    if (fresh.length) {
+      const find = (name: string) => fresh.find(({ source }) => matchesFile(source.rule, relative(path, name)));
+      visitSessionFiles(path, fresh.some(({ source }) => source.rule.pattern.startsWith('**/')), find,
+        (name, stats, reader) => this.capture(reader, name, stats), () => {
+          for (const { source } of fresh) this.sources.report(source.id, { diagnostic: '无法扫描会话目录' });
+        });
+    }
     const watcher = watch(path, {
       followSymlinks: false,
       alwaysStat: true,
       depth: recursive ? undefined : 0,
-      ignored: (name, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile()
-        && !readers.some(({ source }) => matchesFile(source.rule, relative(path, name))))),
+      ignored: (name, stats) => Boolean(stats?.isSymbolicLink() || (stats?.isFile() && !accepts(name))),
       awaitWriteFinish: { stabilityThreshold: 50, pollInterval: 25 },
     });
     const root = { watcher, readers, ready: false };
@@ -253,6 +268,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
       if (this.roots.get(path) === root && stats?.isFile()) this.observe(root, name, stats);
     };
     watcher.on('add', observe).on('change', observe).on('unlink', name => {
+      if (this.roots.get(path) !== root) return;
       for (const reader of readers) this.forget(reader, name);
     }).on('ready', () => {
       if (this.roots.get(path) !== root) return;
@@ -266,13 +282,41 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
     });
   }
 
+  private capture(reader: Reader, path: string, stats: Stats): void {
+    const { id, rule } = reader.source;
+    const startup: Baseline = { identity: identity(stats), size: stats.size };
+    reader.startup.set(path, startup);
+    if (rule.format !== 'json' || stats.size > MAX_SNAPSHOT) return;
+    // Unlike an append-only log, a JSON snapshot can be replaced in full
+    // before the first async read. Retain only the IDs already complete.
+    try {
+      const bytes = readSessionFileSync(rule.root, path, MAX_SNAPSHOT);
+      const hash = digest(bytes);
+      const matches: Match[] = [];
+      const saved = this.database.sessionFileCursor(id, digest(relative(rule.root, path)));
+      if (saved?.signature !== reader.signature || saved.digest !== hash) {
+        const base: unknown = JSON.parse(bytes.toString('utf8'));
+        for (const row of snapshotRows(rule, base)) {
+          const { session, turn } = matchCustom(rule, row, base);
+          if (session && turn) matches.push({ key: digest(terminalId(id, session, turn)), history: true, hasAnswer: false });
+        }
+      }
+      startup.snapshot = { digest: hash, matches };
+    } catch (error) {
+      // A partial JSON write has no completed snapshot yet. The normal
+      // reader reports parse errors and retries once the write finishes.
+      if (error instanceof SyntaxError) startup.snapshot = { digest: '', matches: [] };
+    }
+  }
+
   private reportError(root: Root): void {
     for (const { source } of root.readers) this.sources.report(source.id, { diagnostic: '无法监听会话目录，请检查目录权限' });
   }
 
-  private stop(root: Root): void {
+  private stop(root: Root, keep?: Reader[]): void {
     root.ready = false;
     for (const reader of root.readers) {
+      if (keep?.includes(reader)) continue;
       for (const job of reader.files.values()) {
         clearTimeout(job.retry);
         this.pending.delete(job);
@@ -286,6 +330,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
   }
 
   private forget(reader: Reader, path: string): void {
+    reader.startup.delete(path);
     const job = reader.files.get(path);
     if (!job) return;
     clearTimeout(job.retry);
@@ -303,10 +348,8 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
       if (!matchesFile(source.rule, name)) continue;
       let job = reader.files.get(path);
       if (!job) {
-        // NTFS creation times can lead Date.now(). Use the initial enumeration
-        // boundary, not the clocks, to suppress pre-existing terminal records.
-        const existed = !root.ready && reader.seeding;
-        job = { reader, path, key: digest(name), baseline: existed ? stats.size : 0, retries: 0 };
+        job = { reader, path, key: digest(name), startup: reader.startup.get(path), retries: 0 };
+        reader.startup.delete(path);
         reader.files.set(path, job);
         if (!root.ready) reader.initial.add(job);
         this.sources.report(source.id, { files: reader.files.size });
@@ -391,30 +434,39 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
       const continuing = sameRule && saved.identity === identity(stats);
       const cursor: SessionFileCursor = {
         signature, identity: identity(stats), size: stats.size, mtime: stats.mtimeMs, digest: '', offset: 0,
-        baseline: continuing ? saved.baseline : sameRule ? 0 : job.baseline,
+        baseline: 0,
       };
-      const matches: Match[] = [];
+      const startup = job.startup;
+      const matches: Match[] = startup?.snapshot?.matches.slice() ?? [];
       let diagnostic = '';
       const check = (row: Record<string, unknown>, base: unknown, history: boolean) => {
         const { session, turn, answer, skip } = matchCustom(rule, row, base);
         if (!session || !turn) { diagnostic = skip ?? ''; return; }
-        const eventId = scopedSourceEventId('custom-session', source.id, JSON.stringify([session, turn]));
-        matches.push({ key: digest(eventId), eventId, history, session, turn, answer, hasAnswer: Boolean(answer) });
+        const eventId = terminalId(source.id, session, turn);
+        const key = digest(eventId);
+        matches.push(history ? { key, history, hasAnswer: false }
+          : { key, eventId, history, session, turn, answer, hasAnswer: Boolean(answer) });
         diagnostic = history ? '已建立历史基线' : '';
       };
       if (rule.format === 'json') {
         if (stats.size > MAX_SNAPSHOT) throw new RangeError();
         const bytes = await read(file, 0, stats.size);
         cursor.digest = digest(bytes);
-        if (!continuing || cursor.digest !== saved.digest) {
+        if (cursor.digest === startup?.snapshot?.digest) {
+          if (matches.length) diagnostic = '已建立历史基线';
+        } else if (!continuing || cursor.digest !== saved.digest) {
           const base: unknown = JSON.parse(bytes.toString('utf8'));
-          for (const row of snapshotRows(rule, base)) check(row, base, !sameRule && job.baseline > 0);
+          for (const row of snapshotRows(rule, base)) check(row, base, !!startup && !startup.snapshot);
         }
       } else {
         if (continuing && stats.size >= saved.size && saved.digest === await anchors(file, saved.offset)
           && !(stats.size === saved.size && stats.mtimeMs !== saved.mtime)) {
           cursor.offset = saved.offset;
-        } else if (sameRule) cursor.baseline = 0;
+          cursor.baseline = saved.baseline;
+        }
+        if (startup) {
+          cursor.baseline = startup.identity === cursor.identity && stats.size >= startup.size ? startup.size : 0;
+        }
         const { bytes, skipped, partial } = await block(file, cursor.offset, stats.size);
         cursor.offset += skipped;
         const start = cursor.offset;
@@ -448,6 +500,7 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
       if (!matches.length && isDeepStrictEqual(saved, cursor)) {
         this.sources.report(source.id, { lastReadAt: new Date().toISOString(), diagnostic });
       } else this.commit(job, cursor, matches, diagnostic);
+      job.startup = undefined;
       job.observed = this.stamp(stats);
       job.retries = 0;
     } finally { await file.close(); }
@@ -458,7 +511,9 @@ export class CustomSessionWatcherService implements OnModuleInit, OnModuleDestro
     let matched = false;
     let channels: string[] | undefined;
     this.database.commitSessionFile(source.id, job.key, cursor, matches, (index, enrichOnly) => {
-      const { eventId, session, turn, answer } = matches[index]!;
+      const match = matches[index]!;
+      if (match.history) return;
+      const { eventId, session, turn, answer } = match;
       if (source.notify && !enrichOnly) channels ??= this.channels.deliveryChannels();
       this.ingestion.ingest({
         source_event_id: eventId, source: 'custom-session', client: source.id,
