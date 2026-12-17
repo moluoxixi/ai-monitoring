@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { createInterface, type Interface as ReadLineInterface } from 'node:readline';
 import { AppConfigService } from '../config/app-config.service';
+import { childEnvironment } from '../config/child-environment';
 import type { ReplyDispatchResult } from './reply-dispatch.types';
 
 export const CODEX_PROCESS_FACTORY = Symbol('CODEX_PROCESS_FACTORY');
@@ -210,7 +211,7 @@ export class CodexAppServerReplyService implements OnModuleDestroy {
   async dispatch(input: CodexReplyDispatchInput): Promise<CodexReplyDispatchResult> {
     const child = this.processFactory(this.config.codexCommand, ['app-server'], {
       cwd: this.config.projectRoot,
-      env: process.env,
+      env: childEnvironment(),
       windowsHide: true,
     });
     const connection = new CodexAppServerConnection(child, this.config.codexReplyRequestTimeoutMs);

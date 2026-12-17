@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface, type Interface as ReadLineInterface } from 'node:readline';
+import { childEnvironment } from '../config/child-environment';
 import type { ReplyDispatchResult } from './reply-dispatch.types';
 
 export type StreamJsonCliProcessFactory = (
@@ -45,7 +46,7 @@ export class StreamJsonCliReplyRunner {
     }
     const child = this.processFactory(options.command, options.args, {
       cwd: input.cwd,
-      env: process.env,
+      env: childEnvironment(),
       windowsHide: true,
     });
     const reader = createInterface({ input: child.stdout });

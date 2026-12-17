@@ -13,6 +13,7 @@ declare module 'vue' {
   export interface GlobalComponents {
     AppHeader: typeof import('./src/components/layout/AppHeader.vue')['default']
     ChannelBindingDialog: typeof import('./src/components/channels/ChannelBindingDialog.vue')['default']
+    ChannelBindings: typeof import('./src/components/channels/ChannelBindings.vue')['default']
     CredentialBindingDialog: typeof import('./src/components/channels/CredentialBindingDialog.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
     ElButton: typeof import('element-plus/es')['ElButton']
@@ -39,6 +40,7 @@ declare module 'vue' {
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     ExtensionPanel: typeof import('./src/components/extensions/ExtensionPanel.vue')['default']
     MessageFeed: typeof import('./src/components/overview/MessageFeed.vue')['default']
+    OverviewSummary: typeof import('./src/components/overview/OverviewSummary.vue')['default']
     SessionSample: typeof import('./src/components/extensions/SessionSample.vue')['default']
     TaskDetailDialog: typeof import('./src/components/overview/TaskDetailDialog.vue')['default']
   }

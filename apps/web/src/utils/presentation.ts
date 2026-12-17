@@ -1,4 +1,4 @@
-import type { DeliveryState, EventStatus } from '../types/monitor'
+import type { ChannelStatus, DeliveryState, EventStatus } from '../types/monitor'
 
 export const statusLabel = (status: EventStatus): string => ({
   completed: '已完成', failed: '任务失败', interrupted: '已中断', tool_failed: '调用失败', unknown: '未知',
@@ -24,3 +24,20 @@ export const formatTime = (value?: string | null): string => {
 }
 
 export const platformInitial = (label: string): string => label.trim().slice(0, 1).toUpperCase()
+
+export const channelSummary = (item: ChannelStatus) => {
+  if (item.bindingMode !== 'qr' && item.error) return { summary: '本地配置无效', tone: 'error' }
+  if (!item.bound && item.error && item.message) return { summary: '绑定状态未知', tone: 'error' }
+  if (!item.bound) return { summary: '未绑定', tone: '' }
+  if (item.bindingMode === 'none') return { summary: '环境变量配置 · 只读', tone: '' }
+  if (item.bindingMode !== 'qr') return { summary: '绑定已保存 · 未验证投递', tone: '' }
+
+  const connection = item.gatewayReachable === false ? '网关不可用'
+    : item.connected === true ? '已连接' : item.connected === false ? '未连接' : '连接未确认'
+  const delivery = item.deliverable === true
+    ? item.connected ? '可投递' : '可尝试直发'
+    : item.deliverable === false ? '暂不可投递' : '投递能力未确认'
+  const tone = item.error || item.deliverable === false || item.gatewayReachable === false ? 'attention'
+    : item.connected && item.deliverable ? 'bound' : ''
+  return { summary: `绑定已保存 · ${connection} · ${delivery}`, tone }
+}

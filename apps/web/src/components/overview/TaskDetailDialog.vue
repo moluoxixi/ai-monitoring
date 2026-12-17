@@ -6,6 +6,8 @@ import { deliveryLabel, formatTime, statusLabel, statusTone } from '../../utils/
 
 const props = defineProps<{
   modelValue: MonitorEvent | null
+  error: string
+  loading: boolean
   extensions: ExtensionCard[]
   channels: ChannelStatus[]
 }>()
@@ -13,7 +15,7 @@ const emit = defineEmits<{ 'update:modelValue': [event: MonitorEvent | null] }>(
 
 const event = computed(() => props.modelValue)
 const extensionFor = (client: string) => props.extensions.find((item) => item.key === client)
-const clientLabel = (client: string) => extensionFor(client)?.label || client
+const clientLabel = (client: string) => extensionFor(client)?.label || event.value?.source || '其他来源'
 const taskSummary = (item: MonitorEvent) => typeof item.metadata.task_summary === 'string'
   ? item.metadata.task_summary
   : item.message.replace(/^提问[：:]\s*/, '')
@@ -44,10 +46,12 @@ const channelLabel = (id: string) => props.channels.find(channel => channel.id =
     </template>
     <div v-if="event" class="task-detail-content">
       <section class="detail-block">
-        <div class="detail-label"><el-icon><Document /></el-icon>本次提问</div>
+        <div class="detail-label"><el-icon><Document /></el-icon>{{ event.kind === 'test_notification' ? '测试通知' : '本次提问' }}</div>
         <p>{{ taskSummary(event) || '未提供提问内容' }}</p>
       </section>
-      <section v-if="event.status === 'completed'" class="detail-block detail-block-answer">
+      <el-alert v-if="error" :title="error" type="warning" :closable="false" />
+      <p v-else-if="loading" role="status">正在加载详情…</p>
+      <section v-else-if="event.status === 'completed' && event.kind !== 'test_notification'" class="detail-block detail-block-answer">
         <div class="detail-label"><el-icon><CircleCheck /></el-icon>任务结果</div>
         <p>{{ answerText(event) || '未采集到最终回答' }}</p>
       </section>
@@ -64,7 +68,7 @@ const channelLabel = (id: string) => props.channels.find(channel => channel.id =
             <small v-if="delivery.last_error">{{ delivery.last_error }}</small>
           </div>
         </div>
-        <p v-else>未配置通知通道</p>
+        <p v-else>无投递记录</p>
       </section>
     </div>
     <template #footer>

@@ -1,7 +1,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { monitorApi } from '../api/monitor'
 import { useDesktopIntegrations } from './useDesktopIntegrations'
-import type { Delivery, ExtensionPayload, MonitorEvent, MonitorStats, NotificationSettings } from '../types/monitor'
+import { DELIVERY_LIMIT, EVENT_LIMIT, withDeliveries } from '../utils/monitor-events'
+import type { ExtensionPayload, MonitorEvent, MonitorStats, NotificationSettings } from '../types/monitor'
 
 const emptyStats = (): MonitorStats => ({
   events: 0, completed: 0, failed: 0, interrupted: 0, tool_failed: 0,
@@ -13,7 +14,7 @@ export const useMonitor = () => {
   const stats = ref<MonitorStats>(emptyStats())
   const events = ref<MonitorEvent[]>([])
   const extensionPayload = ref<ExtensionPayload>({
-    channels: [], extensions: [], configurableExtensions: [], visibleExtensions: [],
+    channels: [], extensions: [], sessionSources: [], otherEventCount: 0, configurableExtensions: [], visibleExtensions: [],
     visibleEventCount: 0, scanScope: 'unsupported', scanStatus: 'unavailable', scannedAt: null,
     device: { os: 'other', label: '未知设备', container: false },
   })
@@ -33,37 +34,73 @@ export const useMonitor = () => {
 
   const extensions = computed(() => extensionPayload.value.extensions)
   const channels = computed(() => extensionPayload.value.channels)
+  const checkingChannels = ref(false)
+  const channelError = ref('')
+  let channelRevision = 0
+  let channelRequestActive = false
+
+  const readChannels = async (force: boolean) => {
+    if (disposed) return
+    const revision = ++channelRevision
+    channelRequestActive = true
+    // Only explicit checks lock the channel controls. A cold-start probe can
+    // take seconds, and should not delay the dashboard or a user action.
+    checkingChannels.value = force
+    try {
+      const result = await monitorApi.refreshChannels(force)
+      if (disposed || revision !== channelRevision) return
+      extensionPayload.value = { ...extensionPayload.value, channels: result }
+      channelError.value = ''
+    } catch {
+      if (!disposed && revision === channelRevision) channelError.value = '未能更新通道状态，以下为上次结果。请重试。'
+    } finally {
+      if (!disposed && revision === channelRevision) {
+        checkingChannels.value = false
+        channelRequestActive = false
+      }
+    }
+  }
+  const refreshChannels = () => readChannels(true)
+
+  // Startup discovery is asynchronous and does not emit event notifications.
+  // Read only its snapshot for a few seconds, then rely on normal polling.
+  let discoveryTimer: number | undefined
+  let discoveryAttempts = 0
+  const scheduleDiscovery = () => {
+    window.clearTimeout(discoveryTimer)
+    const snapshot = extensionPayload.value
+    if (snapshot.scanScope !== 'host' || snapshot.scannedAt !== null) {
+      discoveryAttempts = 0
+      return
+    }
+    if (disposed || globalThis.document?.hidden || discoveryAttempts >= 5) return
+    discoveryTimer = window.setTimeout(async () => {
+      if (disposed || globalThis.document?.hidden || active) return
+      discoveryAttempts++
+      try {
+        const result = await monitorApi.extensions()
+        // A newer full refresh or explicit channel check always wins.
+        if (!disposed && !active && extensionPayload.value === snapshot) {
+          extensionPayload.value = { ...result, channels: snapshot.channels }
+        }
+      } catch {
+        // The normal refresh path reports persistent failures.
+      }
+      if (!disposed && !active) scheduleDiscovery()
+    }, 750 * (discoveryAttempts + 1))
+  }
 
   const readSnapshot = async () => {
+    // An aggregate read started before or during a channel check may contain cached routes.
+    const revision = channelRequestActive ? undefined : channelRevision
     try {
       const [nextStats, nextEvents, nextDeliveries, nextExtensions, nextNotificationSettings] = await Promise.all([
-        monitorApi.stats(), monitorApi.events(100), monitorApi.deliveries(200), monitorApi.extensions(),
+        monitorApi.stats(), monitorApi.events(EVENT_LIMIT), monitorApi.deliveries(DELIVERY_LIMIT), monitorApi.extensions(),
         monitorApi.notificationSettings().catch(() => notificationSettings.value),
       ])
       if (disposed) return
       stats.value = nextStats
-      const deliveryByEvent = new Map<number, Delivery[]>()
-      for (const delivery of nextDeliveries) {
-        deliveryByEvent.set(delivery.event_id, [...(deliveryByEvent.get(delivery.event_id) || []), delivery])
-      }
-      const enrichedEvents = nextEvents.map(event => {
-        const deliveries = deliveryByEvent.get(event.id) || []
-        const deliveryState = deliveries.some(item => item.state === 'dead') ? 'dead'
-          : deliveries.some(item => item.state === 'retrying') ? 'retrying'
-            : deliveries.some(item => item.state === 'claimed') ? 'claimed'
-            : deliveries.some(item => item.state === 'pending') ? 'pending'
-              : deliveries.length && deliveries.every(item => item.state === 'sent') ? 'sent' : 'not_configured'
-        const deliveryTime = deliveries
-          .map(item => item.sent_at || item.next_attempt_at)
-          .filter((value): value is string => Boolean(value))
-          .sort().at(-1) || null
-        return {
-          ...event,
-          deliveries,
-          delivery_state: deliveryState,
-          delivery_time: deliveryTime,
-        }
-      })
+      const enrichedEvents = withDeliveries(nextEvents, nextDeliveries)
       const visible = new Set(nextExtensions.visibleExtensions)
       for (const event of enrichedEvents) {
         if (eventHistoryInitialized && !seenEventIds.has(event.id) && visible.has(event.client)) {
@@ -77,7 +114,17 @@ export const useMonitor = () => {
       }
       eventHistoryInitialized = true
       events.value = enrichedEvents
-      extensionPayload.value = nextExtensions
+      if (revision === channelRevision) {
+        extensionPayload.value = nextExtensions
+        channelError.value = ''
+        // The initial aggregate may contain only local QR bindings. Join the
+        // server's in-flight connection check once, without forcing a new one.
+        if (revision === 0 && nextExtensions.channels.some(channel =>
+          channel.bindingMode === 'qr' && channel.bound && channel.connected === undefined,
+        )) void readChannels(false)
+      } else {
+        extensionPayload.value = { ...nextExtensions, channels: channels.value }
+      }
       notificationSettings.value = nextNotificationSettings
       error.value = ''
     } catch (reason) {
@@ -97,6 +144,7 @@ export const useMonitor = () => {
     } finally {
       active = undefined
       refreshing.value = false
+      if (!disposed) scheduleDiscovery()
     }
   }
   const refresh = (quiet = false) => {
@@ -123,6 +171,7 @@ export const useMonitor = () => {
   }
 
   onMounted(() => {
+    globalThis.document?.addEventListener('visibilitychange', scheduleDiscovery)
     void refresh()
     setPolling(false)
     if (typeof EventSource === 'undefined') return
@@ -140,10 +189,15 @@ export const useMonitor = () => {
   })
   onBeforeUnmount(() => {
     disposed = true
+    globalThis.document?.removeEventListener('visibilitychange', scheduleDiscovery)
+    window.clearTimeout(discoveryTimer)
     window.clearInterval(poll)
     window.clearTimeout(coalesce)
     stream?.close()
   })
 
-  return { stats, events, extensions, channels, extensionPayload, notificationSettings, loading, refreshing, error, refresh, desktop }
+  return {
+    stats, events, extensions, channels, extensionPayload, notificationSettings, loading, refreshing, error, refresh, desktop,
+    checkingChannels, channelError, refreshChannels,
+  }
 }

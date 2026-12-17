@@ -1,18 +1,24 @@
 export interface ChannelStatus {
   id: string;
   label: string;
+  /** A local notification route exists. This alone does not prove connectivity. */
   bound: boolean;
   error: boolean;
+  connected?: boolean;
+  gatewayReachable?: boolean;
+  /** Whether the transport's prerequisites are present for a delivery attempt. */
+  deliverable?: boolean;
   bindingMode: 'qr' | 'credential' | 'external' | 'none';
   message?: string;
 }
 
 export type BindingStartResult =
-  | { mode: 'qr'; qrUrl: string; message: string }
+  | { mode: 'qr'; qrUrl: string; message: string; sessionId: string }
   | { mode: 'credential'; message: string; helpUrl?: string; form?: ChannelFormSchema }
   | { mode: 'external'; message: string };
 
 export interface BindingWaitResult {
+  state?: 'pending' | 'awaiting_context' | 'bound' | 'failed' | 'cancelled' | 'expired';
   connected: boolean;
   bound: boolean;
   message: string;
@@ -22,7 +28,8 @@ export interface BindingWaitResult {
 export interface ChannelProvider {
   readonly ids: readonly string[];
   availableChannels(): string[];
-  status(): Promise<ChannelStatus[]>;
+  /** A local-only snapshot must not wait for network or CLI probes. */
+  status(options?: { localOnly?: boolean }): Promise<ChannelStatus[]>;
   /**
    * Deliver the already-rendered notification text.
    *
@@ -30,10 +37,10 @@ export interface ChannelProvider {
    * append metadata, or otherwise rewrite the message.
    */
   send(channel: string, message: string): Promise<void>;
-  startBinding?(channel: string): Promise<BindingStartResult>;
+  startBinding?(channel: string, sessionId?: string): Promise<BindingStartResult>;
   bindCredential?(channel: string, credential: string | Record<string, unknown>): Promise<BindingWaitResult>;
-  waitBinding?(channel: string): Promise<BindingWaitResult>;
-  cancelBinding?(channel: string): Promise<void>;
+  waitBinding?(channel: string, sessionId?: string): Promise<BindingWaitResult>;
+  cancelBinding?(channel: string, sessionId?: string): Promise<void>;
   unbind?(channel: string): Promise<boolean>;
 }
 import type { ChannelFormSchema } from './apprise-platforms';

@@ -2,6 +2,7 @@ import { chmodSync, cpSync, copyFileSync, existsSync, mkdirSync, readFileSync, r
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { prepareOpenClawTemplate } from '../../../scripts/desktop-openclaw-state.mjs'
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const projectRoot = resolve(desktopRoot, '../..')
@@ -28,6 +29,8 @@ if (reuseResources) {
     join(resourceRoot, 'node_modules', 'better-sqlite3'),
     join(resourceRoot, 'node_modules', 'openclaw', 'openclaw.mjs'),
     join(resourceRoot, 'plugins', 'openclaw-ai-monitor-replies', 'package.json'),
+    join(resourceRoot, 'scripts', 'desktop-openclaw-state.mjs'),
+    join(resourceRoot, 'openclaw-state-template', 'state', 'openclaw.sqlite'),
   ]
   if (requiredResources.every((resource) => existsSync(resource))) {
     console.log(`Reusing prepared desktop resources at ${resourceRoot}`)
@@ -103,6 +106,13 @@ if (!skipOpenClaw) {
     AIMONITOR_PROJECT_ROOT: resourceRoot,
     AIMONITOR_DATA_ROOT: stateTemplate,
     OPENCLAW_STATE_DIR: stateTemplate,
+    OPENCLAW_CONFIG_PATH: join(stateTemplate, 'openclaw.json'),
+    OPENCLAW_GATEWAY_TOKEN: '',
+    OPENCLAW_GATEWAY_PASSWORD: '',
+    OPENCLAW_GATEWAY_URL: '',
+    AIMONITOR_REPLY_PLUGIN_PATH: join(resourceRoot, 'plugins', 'openclaw-ai-monitor-replies'),
+    AIMONITOR_REPLY_TOKEN: '',
+    AIMONITOR_INGEST_TOKEN: '',
     AIMONITOR_OPENCLAW_CLI_PATH: join(resourceRoot, 'node_modules', 'openclaw', 'openclaw.mjs'),
     AIMONITOR_OPENCLAW_VERSION: openClawVersion,
     AI_MONITOR_QQBOT_PLUGIN_VERSION: qqPluginVersion,
@@ -119,6 +129,7 @@ if (!skipOpenClaw) {
       throw new Error(`OpenClaw 插件准备失败: ${script}${result.error ? `: ${result.error.message}` : ''}`)
     }
   }
+  prepareOpenClawTemplate(stateTemplate, resourceRoot)
 }
 
 // Node resolves dependencies through resources/node_modules. The package metadata

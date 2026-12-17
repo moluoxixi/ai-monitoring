@@ -135,17 +135,15 @@ const LEGACY_KEY_MIGRATION: Record<string, string> = {
 @Injectable()
 export class ExtensionsService implements OnModuleDestroy {
   private readonly extensions = new Map(EXTENSIONS.map((extension) => [extension.key, extension]));
-  private readonly customSources = new Set<string>();
   private readonly notifications = new Set<string>();
   private readonly sessionClients = new Set<string>();
   private readonly unsubscribe?: () => void;
 
-  constructor(@Optional() sources?: SessionSourcesService) {
+  constructor(@Optional() private readonly sources?: SessionSourcesService) {
     if (!sources) return;
     // SQLite calls resolve() while reading rows. Rebuild only on a configuration
     // change, keeping lookup independent of the number of registered sources.
     const refresh = () => {
-      this.customSources.clear();
       this.notifications.clear();
       this.sessionClients.clear();
       for (const [key, extension] of this.extensions) {
@@ -164,7 +162,6 @@ export class ExtensionsService implements OnModuleDestroy {
         }
         if (!isCustomClient(id)) continue;
         this.extensions.set(id, customDefinition(id, rule.name, enabled));
-        this.customSources.add(id);
         if (enabled && notify) this.notifications.add(id);
       }
     };
@@ -184,6 +181,14 @@ export class ExtensionsService implements OnModuleDestroy {
     return Array.from(this.extensions.values(), (extension) => this.copy(extension));
   }
 
+  sessionSources() {
+    // The dashboard only needs the watchers' in-memory counters. Keep local
+    // paths, rules and diagnostics behind the session source API.
+    return this.sources?.catalog().sources.map(({ id, enabled, files, baselineAt }) => ({
+      id, enabled, files, baselineAt,
+    })) ?? [];
+  }
+
   cards(states: Record<string, ExtensionRuntimeState>): Array<ExtensionDefinition & ExtensionRuntimeState> {
     return this.definitions().map((extension) => {
       const key = extension.key;
@@ -193,7 +198,7 @@ export class ExtensionsService implements OnModuleDestroy {
       if (configured) signals.add('sessions');
       return {
         ...extension,
-        detected: state?.detected || this.customSources.has(key),
+        detected: state?.detected ?? false,
         cliAvailable: state?.cliAvailable ?? false,
         running: state?.running ?? false,
         monitorConfigured: state?.monitorConfigured || configured,
@@ -202,17 +207,30 @@ export class ExtensionsService implements OnModuleDestroy {
     });
   }
 
-  configurableKeys(snapshot?: PlatformScanSnapshot): string[] {
+  configurableKeys(
+    snapshot?: PlatformScanSnapshot,
+    settings?: UserSettingsSnapshot,
+    counts?: ReadonlyMap<string, number>,
+  ): string[] {
     const supported = [...this.extensions.keys()];
-    if (!snapshot || snapshot.scanStatus === 'unavailable') return supported;
-    // An explicitly configured source works even when the CLI is absent from
-    // PATH. Keep retired keys selectable so historical messages stay readable.
-    return supported.filter((key) => snapshot.platforms[key]?.detected || this.sessionClients.has(key)
+    const pending = snapshot?.scanScope === 'host' && snapshot.scannedAt === null;
+    if (!snapshot || (snapshot.scanStatus === 'unavailable' && !pending)) return supported;
+    // Configuration, history and an explicit selection survive a missed probe.
+    // None of them is evidence that the application is installed.
+    const selected = new Set(settings?.hasVisiblePreference ? settings.visibleExtensions : []);
+    return supported.filter((key) => snapshot.platforms[key]?.detected
+      || snapshot.platforms[key]?.monitorConfigured || this.sessionClients.has(key)
+      || settings?.monitorVerification?.[key]?.monitorVerified || (counts?.get(key) ?? 0) > 0 || selected.has(key)
       || this.extensions.get(key)?.runtime === 'custom');
   }
 
-  effectiveVisibleKeys(snapshot: PlatformScanSnapshot | undefined, settings: UserSettingsSnapshot): string[] {
-    const configurable = this.configurableKeys(snapshot);
+  effectiveVisibleKeys(
+    snapshot: PlatformScanSnapshot | undefined,
+    settings: UserSettingsSnapshot,
+    // Before the first scan completes, event ingestion must continue to
+    // honor saved preferences without muting a client still being probed.
+    configurable = this.configurableKeys(snapshot?.scannedAt === null ? undefined : snapshot, settings),
+  ): string[] {
     if (!settings.hasVisiblePreference) return configurable;
     const allowed = new Set(configurable);
     return settings.visibleExtensions.filter((key) => allowed.has(key));

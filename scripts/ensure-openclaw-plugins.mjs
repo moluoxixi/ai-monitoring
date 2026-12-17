@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const resourceRoot = resolve(process.env.AIMONITOR_RESOURCE_ROOT?.trim() || resolve(dirname(fileURLToPath(import.meta.url)), '..'))
 const envPath = join(resourceRoot, '.env')
 if (existsSync(envPath)) process.loadEnvFile(envPath)
+// The standalone and Docker installers do not ship the desktop state helper.
+const desktop = process.argv.includes('--desktop') ? await import('./desktop-openclaw-state.mjs') : null
 
 const definitions = [
   {
@@ -20,6 +23,7 @@ const definitions = [
   },
   {
     id: 'ai-monitor-replies',
+    packageName: '@ai-monitor/openclaw-replies',
     localPath: process.env.AIMONITOR_REPLY_PLUGIN_PATH?.trim()
       || join(resourceRoot, 'plugins', 'openclaw-ai-monitor-replies'),
     version: '1.0.5',
@@ -52,6 +56,7 @@ const runOpenClaw = (args, stdio = 'pipe') => {
   const result = spawnSync(command, commandArgs, {
     encoding: 'utf8',
     stdio,
+    maxBuffer: 16 * 1024 * 1024,
     windowsHide: true,
   })
   if (result.error || result.status !== 0) {
@@ -60,8 +65,8 @@ const runOpenClaw = (args, stdio = 'pipe') => {
   return result
 }
 
-const loadRegistry = () => {
-  const result = runOpenClaw(['plugins', 'list', '--json'])
+const loadRegistry = (args = ['plugins', 'list', '--json']) => {
+  const result = runOpenClaw(args)
   try {
     return JSON.parse(result.stdout)
   } catch {
@@ -69,13 +74,21 @@ const loadRegistry = () => {
   }
 }
 
-const readPluginVersion = (plugin) => {
+const readPluginVersion = (definition, plugin) => {
   if (!plugin?.rootDir) return undefined
+  let metadata
   try {
-    return JSON.parse(readFileSync(join(plugin.rootDir, 'package.json'), 'utf8')).version
+    metadata = JSON.parse(readFileSync(join(plugin.rootDir, 'package.json'), 'utf8'))
   } catch {
-    return undefined
+    if (!desktop) return undefined
   }
+  if (desktop) {
+    desktop.assertInside(process.env.OPENCLAW_STATE_DIR, plugin.rootDir)
+    if (metadata?.name !== definition.packageName) {
+      throw new Error(`Refusing to modify unowned OpenClaw plugin: ${definition.id}`)
+    }
+  }
+  return metadata?.version
 }
 
 const verifyStartupCapability = (definition, plugin) => {
@@ -119,23 +132,36 @@ const configureReplyPlugin = () => {
   const timeoutMs = Number.isFinite(configuredTimeout)
     ? Math.max(1_000, Math.min(configuredTimeout, 60_000))
     : 30_000
-  runOpenClaw([
-    'config',
-    'set',
-    'plugins.entries.ai-monitor-replies.config',
-    JSON.stringify({ replyToken, replyUrl, timeoutMs }),
-    '--strict-json',
-  ])
+  // Keep the token out of process listings and OpenClaw's config audit argv.
+  const temp = mkdtempSync(join(tmpdir(), 'ai-monitor-replies-'))
+  try {
+    const batch = join(temp, 'config.json')
+    writeFileSync(batch, JSON.stringify([{
+      path: 'plugins.entries.ai-monitor-replies.config',
+      value: { replyToken, replyUrl, timeoutMs },
+    }]), { mode: 0o600 })
+    runOpenClaw(['config', 'set', '--batch-file', batch])
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
 }
 
+const refreshed = desktop && loadRegistry(['plugins', 'registry', '--refresh', '--json'])
 let registry = loadRegistry()
 for (const definition of definitions) {
   const plugin = registry.plugins?.find((item) => item.id === definition.id)
-  const installedVersion = readPluginVersion(plugin)
+  const installedVersion = readPluginVersion(definition, plugin)
   if (plugin?.status === 'loaded' && installedVersion === definition.version) {
     verifyStartupCapability(definition, plugin)
     verifyRuntimeHook(definition)
     continue
+  }
+  if (desktop) {
+    const recordedPath = refreshed.registry?.installRecords?.[definition.id]?.installPath
+    const versionDrift = installedVersion && installedVersion !== definition.version
+    if (plugin ? !versionDrift : recordedPath && existsSync(recordedPath)) {
+      throw new Error(`OpenClaw plugin ${definition.id} did not load after registry refresh`)
+    }
   }
 
   console.log(`Installing ${definition.id} ${definition.version} into the OpenClaw state volume.`)
@@ -153,7 +179,7 @@ for (const definition of definitions) {
   registry = loadRegistry()
 
   const installed = registry.plugins?.find((item) => item.id === definition.id)
-  if (installed?.status !== 'loaded' || readPluginVersion(installed) !== definition.version) {
+  if (installed?.status !== 'loaded' || readPluginVersion(definition, installed) !== definition.version) {
     throw new Error(`OpenClaw plugin ${definition.id} did not load at version ${definition.version}`)
   }
   verifyStartupCapability(definition, installed)

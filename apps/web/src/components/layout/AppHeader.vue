@@ -15,7 +15,7 @@ defineEmits<{ refresh: []; view: [value: string]; toggleTheme: [] }>()
     </div>
     <nav class="header-tabs" aria-label="主视图">
       <button :class="{ active: activeView === 'overview' }" type="button" aria-label="消息" @click="$emit('view', 'overview')">
-        <el-icon><Bell /></el-icon><span>消息</span><small>{{ eventCount }}</small>
+        <el-icon><Bell /></el-icon><span>消息</span><small title="全部来源累计入库事件数">{{ eventCount }}</small>
       </button>
       <button :class="{ active: activeView === 'extensions' }" type="button" aria-label="扩展" @click="$emit('view', 'extensions')">
         <el-icon><Grid /></el-icon><span>扩展</span>

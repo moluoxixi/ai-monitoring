@@ -188,6 +188,18 @@ describe('EventIngestionService', () => {
     expect(setup.markMonitorVerified).toHaveBeenCalledWith('qoder-quest', 'qoder');
   });
 
+  it('allows the first verified result from a missed application unless explicitly muted', () => {
+    const setup = serviceFor();
+    const settings = {
+      snapshot: () => ({ hasVisiblePreference: false, visibleExtensions: [], monitorVerification: {} }),
+      markMonitorVerified: setup.markMonitorVerified,
+    };
+    const scanner = { snapshot: () => ({ scanScope: 'host', scanStatus: 'reliable', platforms: {} }) };
+    const service = new EventIngestionService(setup.database, setup.config, setup.extensions, settings as never, scanner as never);
+    service.ingest({ ...event(), source: 'codex-session', client: 'codex-desktop' }, ['openclaw-qq']);
+    expect(setup.insertEvent).toHaveBeenCalledWith(expect.objectContaining({ client: 'codex-desktop' }), ['openclaw-qq'], 1_500);
+  });
+
   it('keeps hidden-platform events but does not create notification deliveries', () => {
     const setup = serviceFor(vi.fn(() => [7, true, 0]));
     const settings = {

@@ -232,9 +232,10 @@ export class DatabaseService implements OnModuleDestroy {
     let rows: Record<string, unknown>[];
     if (client) {
       const resolved = this.extensions.resolve(client);
-      const predicate = resolved === 'other' ? 'lower(client) = lower(?)' : 'ai_client_key(client) = ?';
+      const exact = resolved === 'other' && client.trim().toLowerCase() !== 'other';
+      const predicate = exact ? 'lower(client) = lower(?)' : 'ai_client_key(client) = ?';
       rows = this.db.prepare(`SELECT * FROM events WHERE ${predicate} ORDER BY id DESC LIMIT ?`)
-        .all(resolved === 'other' ? client : resolved, safeLimit) as Record<string, unknown>[];
+        .all(exact ? client : resolved, safeLimit) as Record<string, unknown>[];
     } else {
       rows = this.db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(safeLimit) as Record<string, unknown>[];
     }
@@ -315,6 +316,17 @@ export class DatabaseService implements OnModuleDestroy {
     return counts;
   }
 
+  // A queued notification belongs to the previous recipient. Revoke outstanding
+  // leases as well, so a late completion cannot requeue it for a new account.
+  cancelPendingChannelDeliveries(channel: string): number {
+    return this.db.prepare(`
+      UPDATE deliveries
+      SET state = 'dead', last_error = '通道已解绑或更换账号，已停止自动投递',
+          lease_token = NULL, lease_expires_at = NULL
+      WHERE channel = ? AND state IN ('pending', 'retrying', 'claimed')
+    `).run(channel).changes;
+  }
+
   listDeliveries(limit = 100, client?: string): DeliveryRow[] {
     const safeLimit = this.limit(limit);
     let query = `
@@ -323,8 +335,9 @@ export class DatabaseService implements OnModuleDestroy {
     const params: Array<string | number> = [];
     if (client) {
       const resolved = this.extensions.resolve(client);
-      query += resolved === 'other' ? ' WHERE lower(e.client) = lower(?)' : ' WHERE ai_client_key(e.client) = ?';
-      params.push(resolved === 'other' ? client : resolved);
+      const exact = resolved === 'other' && client.trim().toLowerCase() !== 'other';
+      query += exact ? ' WHERE lower(e.client) = lower(?)' : ' WHERE ai_client_key(e.client) = ?';
+      params.push(exact ? client : resolved);
     }
     query += ' ORDER BY d.id DESC LIMIT ?';
     params.push(safeLimit);

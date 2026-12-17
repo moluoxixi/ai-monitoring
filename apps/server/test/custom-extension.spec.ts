@@ -36,7 +36,7 @@ function createFixture() {
   const settings = new UserSettingsService(config, extensions);
   const database = new DatabaseService(config, extensions);
   cleanup.push(() => { database.onModuleDestroy(); extensions.onModuleDestroy(); });
-  const channels = { deliveryChannels: () => ['openclaw-qq'], status: async () => [] } as unknown as ChannelsService;
+  const channels = { deliveryChannels: () => ['openclaw-qq'], snapshot: async () => [] } as unknown as ChannelsService;
   const scanner = { snapshot: () => ({ scanStatus: 'reliable', platforms: {} }) } as unknown as PlatformScannerService;
   const ingestion = new EventIngestionService(database, config, extensions, settings, scanner);
   const events = new EventsController(database, channels, extensions, ingestion);
@@ -81,7 +81,7 @@ describe('custom file extension registration', () => {
     const initial = await cards.list();
     expect(initial.visibleEventCount).toBe(2);
     expect(initial.extensions.find(card => card.key === id)).toMatchObject({
-      label: '新名称', runtime: 'custom', event_count: 1, monitorVerified: true,
+      label: '新名称', runtime: 'custom', event_count: 1, monitorVerified: true, detected: false,
       adapter: { active: true, capabilities: { completed: true, failed: false, interrupted: false } },
     });
     cards.savePreferences({ visibleExtensions: [id] });

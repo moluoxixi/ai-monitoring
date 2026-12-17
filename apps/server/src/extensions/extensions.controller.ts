@@ -19,19 +19,21 @@ export class ExtensionsController {
 
   @Get()
   async list() {
-    const channelData = await this.channels.status();
+    const channelData = await this.channels.snapshot();
     const snapshot = this.scanner.snapshot();
     const settings = this.settings.snapshot();
-    const configurableExtensions = this.extensions.configurableKeys(snapshot);
-    const visibleExtensions = this.extensions.effectiveVisibleKeys(snapshot, settings);
     const counts = this.database.countEventsByClient();
+    const configurableExtensions = this.extensions.configurableKeys(snapshot, settings, counts);
+    const visibleExtensions = this.extensions.effectiveVisibleKeys(snapshot, settings, configurableExtensions);
     return {
       channels: channelData,
+      sessionSources: this.extensions.sessionSources(),
       extensions: this.extensions.cards(snapshot.platforms).map((definition) => ({
         ...this.card(definition, settings.monitorVerification[definition.key]),
         event_count: counts.get(definition.key) ?? 0,
       })),
       visibleEventCount: visibleExtensions.reduce((total, key) => total + (counts.get(key) ?? 0), 0),
+      otherEventCount: counts.get('other') ?? 0,
       configurableExtensions,
       visibleExtensions,
       scanScope: snapshot.scanScope,
@@ -42,14 +44,16 @@ export class ExtensionsController {
   }
 
   @Post('scan')
-  scan() {
-    this.scanner.scan();
+  async scan() {
+    await this.scanner.scan();
     return this.list();
   }
 
   @Put('preferences')
   savePreferences(@Body() body: UpdateVisibleExtensionsDto) {
-    const configurableExtensions = this.extensions.configurableKeys(this.scanner.snapshot());
+    const configurableExtensions = this.extensions.configurableKeys(
+      this.scanner.snapshot(), this.settings.snapshot(), this.database.countEventsByClient(),
+    );
     const visibleExtensions = this.settings.updateVisibleExtensions(body.visibleExtensions, configurableExtensions);
     return { visibleExtensions };
   }

@@ -67,7 +67,9 @@ Cursor Desktop
   -> 通知中心 :8787
 ```
 
-通知中心负责任务详情、失败原因、消息概览、重试和通道状态。OpenClaw 只作为后台 QQ/微信发送网关，不作为本项目用户界面。`8787` 是唯一入口。Vue 3 主界面提供“消息”“扩展”两个视图：消息支持搜索、按独立的 CLI/Desktop/Quest 平台和状态筛选；扩展页会分别展示 Codex、Claude、Qoder（含 CLI、Desktop、Quest）、Hermes、Cursor 的独立条目，可切换“已检测/已展示”、重新扫描、选择显示平台并配置通知长度。点击消息直接打开本地任务详情。
+通知中心的入口是 `8787`。在「消息」中可以搜索或按来源和状态筛选，点击任务查看回答正文。在「扩展」中可查看客户端检测结果、管理文件监听规则、配置全局通知通道及消息长度。
+
+首页分别显示检测到的客户端数量、已启用来源发现的会话文件数和累计入库的事件数。Codex CLI 与 Desktop 共用一个会话目录。单个文件可能没有新事件，也可能产生多条任务结果、工具错误或诊断记录。新安装默认只增量监听 Codex，重启沿用已有进度。切换到「所有已记录来源」可查看未选平台和其他来源的历史事件。列表默认显示最近 100 条，点选一个来源后会单独查询该来源最近 100 条。
 
 通知中心采用标准 npm workspace：`apps/web` 是 Vue 3 + Vite + Element Plus，`apps/server` 是 NestJS。扩展、事件、数据库、通道 provider、投递 worker 和页面组件均为独立模块。Codex、Claude、Qoder、Hermes、Cursor 都有独立适配器；只有稳定 session、数据库、协议或官方 hook 数据源经过验收后，平台才会报告“已验证可用”。
 
@@ -100,7 +102,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 `RestoreBackup` 会覆盖备份时已存在的配置文件；对当时不存在的文件，只移除本项目 marker，保留安装后新增的用户配置。两种模式都会卸载 OpenClaw `ai-monitor-replies`，但保留 `openclaw-qqbot`、`openclaw-weixin`、扫码登录态和整个 OpenClaw state 目录。已知 state 路径时还会移除其中的精确 bootstrap marker；桌面包或外部 Gateway 使用非默认 state 时传入 `-OpenClawStateDir <path>`。只清理 AI 客户 hooks 时使用 `-SkipOpenClaw`。
 
-扩展页首次启动会按当前环境的进程、PATH 命令和 canonical 配置目录做隔离扫描；Windows 主机显示检测结果，容器或不支持的平台扫描会回退到全部支持目录。用户可在扩展设置中保存要展示的平台集合，这只影响界面，不会停止事件采集、数据库归类或通知投递。消息平台绑定后全局生效：绑定多少个，所有 AI 软件的新事件就向多少个通道分别创建 outbox 投递，其中一个失败不会阻断其它通道。不绑定通道时事件仍保留在本地，但不会产生外发消息。
+应用启动时会在 macOS 和 Windows 后台检测客户端，扩展页自动更新，也可手动重新扫描。容器或宿主机扫描不可用时可查看全部支持的平台。扫描不会改动监听配置、导入历史会话或补发消息。已有配置或事件的平台可从「全部平台」找到。取消勾选某个平台会隐藏它并停止该平台的新通知，保留监听和历史记录。
 
 `scripts/install.ps1` 会自动安装 workspace 依赖并构建。开发模式使用 `npm run dev`，完整生产构建使用 `npm run build`，类型检查使用 `npm run typecheck`，测试使用 `npm test`。
 
@@ -128,7 +130,9 @@ npm run desktop:build
 
 新构建使用临时签名（ad-hoc）校验应用完整性，未经 Apple 公证，首次启动仍可能出现提示。若提示「无法验证开发者」，仅在确认下载来源可信且 SHA-256 与发布页一致后，前往「系统设置 → 隐私与安全性」，找到 AI Monitor 并选择「仍要打开」。若提示「已损坏」，请停止安装并核对版本与校验值。
 
-Tauri 会优先复用 `127.0.0.1:8787` 上健康的通知中心；没有服务时启动 Node sidecar，并等待 `/api/health` 后再打开本地页面。这样已安装的 AI hooks 不需要改成随机端口。桌面构建默认把固定版本的 OpenClaw、QQ 插件和微信插件一起打进安装包，首次启动自动把插件准备到用户数据目录并启动 `127.0.0.1:18789` Gateway。若该端口已有外部 Gateway，桌面端会拒绝复用，因为无法验证其插件 state 和回复令牌；可先关闭外部 Gateway，或继续使用它所连接的现有通知中心。首次构建/首次启动需要访问 npm 下载或校验插件，QQ/微信扫码登录仍需用户在页面中完成。SQLite、用户设置、绑定、OpenClaw 登录状态和通知 outbox 使用系统用户数据目录，不会写入安装包。可通过 `AIMONITOR_OPENCLAW_CLI_PATH` 使用外部 CLI，或设置 `AIMONITOR_DESKTOP_SKIP_OPENCLAW_INSTALL=1` 构建不含 OpenClaw 的精简包。
+Tauri 会优先复用 `127.0.0.1:8787` 上健康的通知中心。需要启动服务时，桌面端会把插件模板复制到用户数据目录，修复安装路径，并启动仅监听本机的 OpenClaw Gateway 和 Node 服务。模板完整时无需联网重装插件。SQLite、绑定、登录态与通知队列保存在用户数据目录，升级不会用模板覆盖现有目录。
+
+自管 Gateway 默认使用 `127.0.0.1:18789`。端口被占用时请关闭冲突的进程，或设置 `AIMONITOR_OPENCLAW_GATEWAY_PORT`。启动、健康检查和 OpenClaw 命令共用同一份配置和凭据。未提供凭据时，桌面端在内存中生成独立的随机令牌，每次启动更换。请勿将 `AIMONITOR_REPLY_TOKEN` 用作网关令牌。可通过 `AIMONITOR_OPENCLAW_CLI_PATH` 指定 CLI。
 
 ## Docker 快速部署
 
@@ -170,7 +174,7 @@ QQ 可直接在通知中心绑定：
 1. 在 `8787` 的扩展页点击 QQ 机器人的“绑定”。
 2. 页面弹出二维码后使用手机 QQ 扫码确认。
 3. 扫码凭据由腾讯官方 `@tencent-connect/qqbot-connector` 获取并写入 OpenClaw；本项目自己的绑定文件只保存发送所需的不透明 target/account ID，UI 和日志不展示这些值。
-4. 绑定完成后立即生效，之后所有 AI 软件的新事件都会发送到 QQ。
+4. 扫码后检查「全局通知通道」中的账号状态。已绑定表示本地已保存通知目标。可点击「刷新状态」核对连接，实际投递结果在消息详情中查看。
 
 Codex CLI/Desktop、Claude CLI/Desktop 和 Qoder CLI 完成通知支持引用回复：在 QQ 中长按该通知并选择“回复”，输入纯文本后发送。所有新通知都由通知中心先渲染成同一条完整文本（标题、`[任务ID:...]` 和正文），再交给各渠道 provider 投递；服务端仍会在数据库中生成不透明 route token，用于保留 30 天有效期、投递状态与分支头校验，但不再把内部标记放进通知影响阅读。已经发出的 `[AI-MONITOR-REPLY:...]` 旧通知继续兼容。为与 QQ 消息格式保持一致，统一正文不附加开始时间、完成时间和总耗时字段。OpenClaw 只会认领“私聊 + 引用 + 有效任务 ID 或旧标记”的消息，普通 QQ 对话、群消息和引用其它通知都会继续走原 OpenClaw 行为。服务端会重新校验当前 QQ 绑定、route 有效期和 QQ message id 幂等。Codex 通过 [Codex App Server](https://developers.openai.com/codex/app-server/) 从最新 thread 执行 `thread/fork + turn/start`；Claude 和 Qoder CLI 优先从事件记录的项目 `cwd` 通过各自 CLI 执行 `--resume <session> --fork-session`，从 `stream-json` 的初始化事件取得新 session ID；历史事件缺少 cwd 时会回查本地 transcript。三者都原子推进该 delivery 的独立分支头，不直接写回或争抢可能被 Desktop 持有的源会话。远程执行使用非交互审批模式，插件确认语只表示后台任务已接收，完整回答会在完成后另发一条 QQ 消息。
 
@@ -180,11 +184,13 @@ Codex CLI/Desktop、Claude CLI/Desktop 和 Qoder CLI 完成通知支持引用回
 
 微信也可在通知中心点击“绑定”。服务调用腾讯插件官方 `openclaw channels login --channel openclaw-weixin` 流程，并把插件生成的二维码显示在页面中；扫码确认后，需要先在微信中给机器人发送任意一条消息，使腾讯协议签发主动回复所需的 context token。页面验证该 token 已由插件落盘后，才会读取当前账号 ID 和扫码用户 ID 作为通知路由并显示绑定成功。本项目自己的绑定文件不保存微信 token，也不会通过“最近私聊”猜测接收目标。
 
-QQ 通知由 OpenClaw Gateway 的官方 `cron --announce` 路径投递，确保复用已运行的 QQ Bot 连接；微信通知使用标准 `message send --json` 直连接口；Apprise/PushPlus 使用 Apprise CLI。上述 provider 都只接收通知中心已经渲染好的完整文本，不再分别拼接标题或正文。正文不经过模型改写，Gateway/插件未确认时不会标记为成功。腾讯微信插件 2.4.6 的 direct-send 入口不会自动恢复已落盘的 context token，Docker 启动入口会校验固定插件版本并应用跨平台兼容补丁，防止 CLI 返回消息 ID 但微信未实际展示。OpenClaw 返回失败时，delivery 保持在 SQLite outbox 中指数退避；连续 10 次失败后进入死信，可通过 relay 重试 API 手工重试。
+QQ 通知由 OpenClaw Gateway 的官方 `cron --announce` 路径投递，确保复用已运行的 QQ Bot 连接；微信通知使用标准 `message send --json` 直连接口；Apprise/PushPlus 使用 Apprise CLI。上述 provider 都只接收通知中心已经渲染好的完整文本，不再分别拼接标题或正文。正文不经过模型改写，Gateway/插件未确认时不会标记为成功。腾讯微信插件 2.4.6 的 direct-send 入口不会自动恢复已落盘的 context token，Docker 启动入口会校验固定插件版本并应用跨平台兼容补丁，防止 CLI 返回消息 ID 但微信未实际展示。明确失败时按退避策略重试。若远端可能已投递但缺少可靠回执，会停止自动重试。此时请先核实接收结果，避免重复通知。
 
 ## 通知通道
 
-通知中心内置 QQ、微信和 PushPlus，并通过已安装的 Apprise v1.12.0 支持企业微信机器人、钉钉机器人、飞书机器人、邮件 SMTP、Bark、Gotify、ntfy、通用 JSON Webhook、Telegram 和 Discord。打开 `8787` 的“扩展”视图即可按平台绑定；每个平台由后端 schema 下发所需字段，前端不会拼接或回显凭据。
+在「扩展 → 全局通知通道」中可分别管理 QQ、微信、PushPlus 和 Apprise 通道。所有来源共用这些绑定。未绑定时，事件只在本地保存。QQ 或微信换号、解绑后，旧收件人尚未发出的通知会停止自动投递，其他通道不受影响。已经交给外部服务的消息无法撤回。
+
+扫码窗口支持刷新、取消和超时重试。刷新后旧二维码失效。微信首次连接请先给机器人发一条消息。遇到额外的手机验证时请按官方客户端提示处理，通知中心不收集验证码。
 
 PushPlus Token 单独保存在 `data/pushplus-binding.json`，其它 Apprise 平台配置保存在 `data/apprise-channels.json`。文件只落在本机并使用受限权限与原子替换写入；通道状态、日志和 API 错误不会返回 Token、密码或完整通知 URL。绑定阶段使用 Apprise `--dry-run` 校验配置格式，不会发送测试消息；需要验证真实可达性时，使用扩展页的“测试通知”。
 

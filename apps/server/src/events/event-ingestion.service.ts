@@ -96,7 +96,8 @@ export class EventIngestionService implements OnModuleDestroy {
     if (explicitlyDiagnostic) event.metadata.notification_state = 'diagnostic';
     else if (recoverableFailure) event.metadata.notification_state = 'provisional';
 
-    const deliveryChannels = explicitlyDiagnostic ? [] : this.deliveryChannelsFor(event.client, channels);
+    const verified = custom || Boolean(VERIFIED_SOURCES[extensionKey]?.has(event.source.trim().toLowerCase()));
+    const deliveryChannels = explicitlyDiagnostic ? [] : this.deliveryChannelsFor(event.client, channels, verified);
     const deliveryDelay = event.status === 'completed'
       ? this.config.answerCaptureGraceMs
       : recoverableFailure ? Number(this.config.recoverableFailureGraceMs || 0) : 0;
@@ -108,7 +109,7 @@ export class EventIngestionService implements OnModuleDestroy {
     if (!custom && sessionId && ['completed', 'interrupted'].includes(event.status)) {
       this.suppressProvisionalFailures(event.client, sessionId);
     }
-    if (inserted && (custom || VERIFIED_SOURCES[extensionKey]?.has(event.source.trim().toLowerCase()))) {
+    if (inserted && verified) {
       try {
         this.settings.markMonitorVerified(extensionKey, event.source);
       } catch (error) {
@@ -118,12 +119,16 @@ export class EventIngestionService implements OnModuleDestroy {
     return [eventId, inserted];
   }
 
-  deliveryChannelsFor(client: string, channels: string[]): string[] {
+  deliveryChannelsFor(client: string, channels: string[], verified = false): string[] {
     if (!channels.length) return [];
     if (isCustomClient(client)) {
       if (!this.extensions.customNotificationsEnabled(client)) return [];
     } else if (!this.scanner) return [...channels];
-    const visible = this.extensions.effectiveVisibleKeys(this.scanner?.snapshot(), this.settings.snapshot());
+    const settings = this.settings.snapshot();
+    // A verified event establishes this source before markMonitorVerified
+    // persists it. A missed install probe must not mute its first new result.
+    if (verified && !settings.hasVisiblePreference) return [...channels];
+    const visible = this.extensions.effectiveVisibleKeys(this.scanner?.snapshot(), settings);
     return visible.includes(client) ? [...channels] : [];
   }
 

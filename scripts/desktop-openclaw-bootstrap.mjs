@@ -1,7 +1,11 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync,
+  readdirSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
+import { preserveInstallMetadata, relocateOpenClawState } from './desktop-openclaw-state.mjs'
 
 const resourceRoot = resolve(process.env.AIMONITOR_RESOURCE_ROOT || resolve(import.meta.dirname, '..'))
 const dataRoot = resolve(process.env.AIMONITOR_DATA_ROOT || join(resourceRoot, 'data'))
@@ -24,13 +28,26 @@ const replyConfig = createHash('sha256')
   .update(JSON.stringify({ replyToken, replyUrl, replyTimeoutMs }))
   .digest('hex')
 const markerPath = join(stateRoot, '.ai-monitor-openclaw')
+const configPath = process.env.OPENCLAW_CONFIG_PATH?.trim() || join(stateRoot, 'openclaw.json')
+
+// A read-only installer can leave its modes on the copy. Keep executable
+// bits and never follow a peer link back into the signed application.
+const makeCopyWritable = path => {
+  const info = lstatSync(path)
+  if (info.isSymbolicLink()) return
+  if (!(info.mode & 0o200)) chmodSync(path, (info.mode & 0o777) | 0o200)
+  if (info.isDirectory()) {
+    for (const entry of readdirSync(path)) makeCopyWritable(join(path, entry))
+  }
+}
 
 const copyTemplate = () => {
   if (!existsSync(templateRoot)) return
-  mkdirSync(stateRoot, { recursive: true })
   if (readdirSync(stateRoot).length > 0) return
   for (const entry of readdirSync(templateRoot)) {
-    cpSync(join(templateRoot, entry), join(stateRoot, entry), { recursive: true })
+    const copy = join(stateRoot, entry)
+    cpSync(join(templateRoot, entry), copy, { recursive: true, verbatimSymlinks: true })
+    makeCopyWritable(copy)
   }
 }
 
@@ -44,6 +61,9 @@ const readMarker = () => {
 }
 
 const expected = {
+  stateRoot,
+  resourceRoot,
+  configPath,
   openclaw: openClawVersion,
   qqbot: qqPluginVersion,
   weixin: weixinPluginVersion,
@@ -51,13 +71,28 @@ const expected = {
   replyConfig,
 }
 
+if (existsSync(templateRoot)) {
+  const resources = realpathSync(resourceRoot)
+  for (const path of [stateRoot, configPath]) {
+    let parent = resolve(resourceRoot, path)
+    while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent)
+    const target = realpathSync(parent)
+    if (target === resources || target.startsWith(resources + sep)) {
+      throw new Error('OpenClaw state must be outside the packaged resources')
+    }
+  }
+}
+mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
 copyTemplate()
-mkdirSync(stateRoot, { recursive: true })
 const current = readMarker()
-if (current && Object.entries(expected).every(([key, value]) => current[key] === value)) {
+const relocated = relocateOpenClawState(stateRoot, resourceRoot, current?.stateRoot)
+const matches = current && Object.entries(expected).every(([key, value]) => current[key] === value)
+if (matches && relocated && !relocated.changed) {
   process.stdout.write(`OpenClaw state is ready at ${stateRoot}\n`)
   process.exit(0)
 }
+// A failed refresh must be retried even if the path repair already committed.
+rmSync(markerPath, { force: true })
 
 const env = {
   ...process.env,
@@ -65,11 +100,12 @@ const env = {
   AIMONITOR_PROJECT_ROOT: resourceRoot,
   AIMONITOR_DATA_ROOT: dataRoot,
   OPENCLAW_STATE_DIR: stateRoot,
+  OPENCLAW_CONFIG_PATH: configPath,
   AI_MONITOR_QQBOT_PLUGIN_VERSION: qqPluginVersion,
   AI_MONITOR_WEIXIN_PLUGIN_VERSION: weixinPluginVersion,
 }
-const run = (script) => {
-  const result = spawnSync(process.execPath, [join(resourceRoot, 'scripts', script)], {
+const run = (script, ...args) => {
+  const result = spawnSync(process.execPath, [join(resourceRoot, 'scripts', script), ...args], {
     cwd: resourceRoot,
     env,
     encoding: 'utf8',
@@ -81,7 +117,11 @@ const run = (script) => {
   }
 }
 
-run('ensure-openclaw-plugins.mjs')
-run('patch-openclaw-weixin.mjs')
+try {
+  run('ensure-openclaw-plugins.mjs', '--desktop')
+  run('patch-openclaw-weixin.mjs')
+} finally {
+  preserveInstallMetadata(stateRoot, relocated?.records)
+}
 writeFileSync(markerPath, `${JSON.stringify(expected, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
 process.stdout.write(`OpenClaw plugins are ready at ${stateRoot}\n`)

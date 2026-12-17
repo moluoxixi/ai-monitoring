@@ -741,6 +741,15 @@ app.use(Router().post('/api/session-sources/preview', json({ limit: '3mb' })));
 
 ---
 
+## Desktop discovery and notification channels
+
+- A client probe supplies installation evidence only. Keep saved selections, configured monitors and recorded sources accessible when a probe misses an installation. Keep dashboard history queries separate from the live stream used for desktop alerts. Scans must leave file baselines, cursors and deliveries unchanged.
+- `GET /api/extensions` uses a nonblocking channel snapshot. A saved route can have `bound: true` with no `connected` field while the first check is pending. Use `GET /api/channels?force=true` for an explicit refresh. Never let a stale probe overwrite a binding change.
+- Keep the Gateway and CLI on the same local port, state, configuration and credential. Pass credentials by environment or protected configuration. Do not place them in arguments, errors or unrelated child environments. An exit code of zero from `channels status --json` can still mean `configOnly: true`. Check the exact account before reporting a connection.
+- Carry the same session ID through QR start, wait and cancel. Poll only pending sessions or sessions awaiting Weixin context. A terminal result stops polling. Check for a new context for the selected account before persisting a Weixin route.
+- Replacing a recipient or unbinding revokes outstanding leases for that channel. A delivery receipt must match the submitted job and run. Treat ambiguous acknowledgements as unknown outcomes to prevent automatic duplicate sends.
+- Test with disposable state and simulated delivery. Include a moved package, repeat startup, missing credentials, late QR results and a revoked claim. Real account data and existing queues must stay outside these tests.
+
 ## Code Review Checklist
 
 <!-- What reviewers should check -->

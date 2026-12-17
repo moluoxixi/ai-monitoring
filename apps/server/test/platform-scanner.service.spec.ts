@@ -1,23 +1,83 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as discovery from '../src/extensions/platform-discovery';
 import { PlatformScannerService } from '../src/extensions/platform-scanner.service';
 
-const stubProcessScan = (scanner: PlatformScannerService): void => {
-  const internals = scanner as unknown as {
-    runningProcesses: () => { value: Set<string>; available: boolean };
-    runningExecutablePaths: () => { value: Set<string>; available: boolean };
+// The only native calls in these fixtures are simulated ps/plutil/PowerShell.
+// Redirect system paths too, so results do not depend on the test machine.
+const host = vi.hoisted(() => ({
+  home: '',
+  output: '',
+  run: vi.fn<(file: string, args: string[], options: { timeout: number },
+    callback: (error: Error | null, output: string) => void) => void>(),
+}));
+vi.mock('node:child_process', () => ({ execFile: host.run }));
+vi.mock('node:os', async (original) => ({
+  ...await original<typeof import('node:os')>(), homedir: () => host.home,
+}));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return {
+    ...fs,
+    existsSync: (path: string) => !['/.dockerenv', '/run/.containerenv'].includes(path) && fs.existsSync(path),
   };
-  vi.spyOn(internals, 'runningProcesses').mockReturnValue({ value: new Set(), available: true });
-  vi.spyOn(internals, 'runningExecutablePaths').mockReturnValue({ value: new Set(), available: true });
-};
+});
+function localPath(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  return /^\/(Applications|opt|usr)(?:\/|$)/.test(normalized) ? join(host.home, 'system', normalized) : path;
+}
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    readdir: (path: string) => fs.readdir(localPath(path)),
+    stat: (path: string) => fs.stat(localPath(path)),
+    access: (path: string, mode: number) => fs.access(localPath(path), mode),
+  };
+});
+
+function install(path: string) {
+  mkdirSync(dirname(localPath(path)), { recursive: true });
+  writeFileSync(localPath(path), '# test fixture', { mode: 0o755 });
+}
+
+function bundle(app: string, name: string, id = 'com.openai.codex') {
+  const path = join(app, 'Contents', 'MacOS', name);
+  install(path);
+  writeFileSync(localPath(join(app, 'Contents', 'Info.plist')), JSON.stringify({
+    CFBundleIdentifier: id, CFBundleExecutable: name,
+  }));
+  return path.replace(/\\/g, '/');
+}
+
+beforeEach(() => {
+  host.home = mkdtempSync(join(tmpdir(), 'Test User '));
+  host.output = '';
+  host.run.mockImplementation((file, args, _options, callback) => {
+    const result = file === '/usr/bin/plutil' ? readFileSync(localPath(args.at(-1)!), 'utf8') : host.output;
+    callback(null, result);
+  });
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+  vi.stubEnv('PATH', '/opt/CLI tools');
+  vi.stubEnv('LOCALAPPDATA', join(host.home, 'Local'));
+  vi.stubEnv('APPDATA', join(host.home, 'Roaming'));
+  for (const key of ['NVM_DIR', 'AIMONITOR_SCAN_SCOPE', 'CONTAINER', 'DOCKER_CONTAINER',
+    'AIMONITOR_QODER_LOGS_PATH', 'AIMONITOR_HERMES_STATE_PATH', 'AIMONITOR_HERMES_SESSIONS_PATH',
+    'AIMONITOR_HERMES_DESKTOP_LOG_PATH']) vi.stubEnv(key, undefined);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  host.run.mockReset();
+  rmSync(host.home, { recursive: true, force: true });
+});
 
 describe('PlatformScannerService', () => {
-  it('always returns a safe, complete support directory', () => {
+  it('always returns a safe, complete support directory', async () => {
     const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
-    stubProcessScan(scanner);
-    const result = scanner.scan();
+    const result = await scanner.scan();
 
     expect(Object.keys(result.platforms)).toEqual([
       'codex-cli', 'codex-desktop', 'claude-cli', 'claude-desktop',
@@ -34,111 +94,175 @@ describe('PlatformScannerService', () => {
     expect(result.scannedAt).toEqual(expect.any(String));
   });
 
-  it('does not inspect mounted paths when the runtime is marked unsupported', () => {
-    const previous = process.env.AIMONITOR_SCAN_SCOPE;
-    process.env.AIMONITOR_SCAN_SCOPE = 'unsupported';
-    try {
-      const scanner = new PlatformScannerService({ codexSessionsPath: process.cwd() } as never);
-      const result = scanner.scan();
-      expect(result.scanScope).toBe('unsupported');
-      expect(Object.values(result.platforms).every((state) => !state.detected && !state.monitorConfigured)).toBe(true);
-    } finally {
-      if (previous === undefined) delete process.env.AIMONITOR_SCAN_SCOPE;
-      else process.env.AIMONITOR_SCAN_SCOPE = previous;
-    }
-  });
-
-  it('falls back to an unavailable scan when the host probe itself throws', () => {
-    const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
-    const internals = scanner as unknown as { runningProcesses: () => unknown };
-    vi.spyOn(internals, 'runningProcesses').mockImplementation(() => { throw new Error('tasklist unavailable'); });
-
-    const result = scanner.scan();
-
-    expect(result.scanStatus).toBe('unavailable');
-    expect(Object.values(result.platforms).every((platform) => !platform.detected)).toBe(true);
-  });
-
-  it('does not spawn a host scan on a fresh file-only installation', () => {
-    const scanner = new PlatformScannerService({} as never, { legacyAutoStart: false } as never);
-    const scan = vi.spyOn(scanner, 'scan');
+  it.each([
+    ['AIMONITOR_SCAN_SCOPE', 'unsupported', false],
+    ['CONTAINER', 'true', true],
+  ] as const)('does not inspect mounted applications when %s is set', async (key, value, container) => {
+    vi.stubEnv(key, value);
+    const scanner = new PlatformScannerService({ codexSessionsPath: host.home } as never);
     scanner.onModuleInit();
-    expect(scan).not.toHaveBeenCalled();
+    const result = await scanner.scan();
+    expect(result.scanScope).toBe('unsupported');
+    expect(result.scanStatus).toBe('unavailable');
+    expect(result.device.container).toBe(container);
+    expect(host.run).not.toHaveBeenCalled();
+    expect(Object.values(result.platforms).every(state => !state.detected && !state.monitorConfigured)).toBe(true);
   });
 
-  it('detects an exact CLI executable without treating a desktop launcher as a CLI', ({ onTestFinished }) => {
-    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    onTestFinished(() => { platform.mockRestore(); });
-    const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
-    stubProcessScan(scanner);
-    const internals = scanner as unknown as {
-      commandAvailable: (command: string) => { value: boolean; available: boolean };
+  it('returns an unavailable, complete snapshot if the host scan itself fails', async () => {
+    vi.spyOn(discovery, 'hostInventory').mockRejectedValueOnce(new Error('host unavailable'));
+    const result = await new PlatformScannerService({} as never).scan();
+    expect(result).toMatchObject({ scanStatus: 'unavailable', scanScope: 'host', scannedAt: expect.any(String) });
+    expect(Object.values(result.platforms).every(state => !state.detected)).toBe(true);
+  });
+
+  it('degrades a failed process query but keeps reliable installation evidence', async () => {
+    host.run.mockImplementationOnce((_file, _args, _options, callback) => callback(new Error('ps unavailable'), ''));
+    install(join(host.home, '.local/bin/codex'));
+    const result = await new PlatformScannerService({} as never).scan();
+
+    expect(result.scanStatus).toBe('degraded');
+    expect(result.platforms['codex-cli']).toMatchObject({ detected: true, running: false });
+  });
+
+  it('starts once in the background on a fresh install, coalesces concurrent scans and supports a later rescan', async () => {
+    let finish!: () => void;
+    host.run.mockImplementationOnce((_file, _args, _options, callback) => {
+      finish = () => callback(null, '');
+    });
+    const scanner = new PlatformScannerService({} as never, { legacyAutoStart: false } as never);
+    expect(scanner.onModuleInit()).toBeUndefined();
+    expect(host.run).toHaveBeenCalledTimes(1);
+    expect(scanner.snapshot()).toMatchObject({ scanScope: 'host', scannedAt: null });
+    const pending = scanner.scan();
+    expect(host.run).toHaveBeenCalledTimes(1);
+    finish();
+    await pending;
+    expect(scanner.snapshot()).toMatchObject({ scanStatus: 'reliable', scannedAt: expect.any(String) });
+    expect(scanner.snapshot().platforms['codex-cli']?.detected).toBe(false);
+    scanner.onModuleInit();
+    expect(host.run).toHaveBeenCalledTimes(1);
+    install('/opt/CLI tools/codex');
+    expect((await scanner.scan()).platforms['codex-cli']?.detected).toBe(true);
+    expect(host.run).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not traverse old transcripts at startup even without a session registry', async () => {
+    const history = vi.fn(() => host.home);
+    const scanner = new PlatformScannerService({
+      get codexSessionsPath() { return history(); },
+      get claudeDesktopTranscriptsPath() { return history(); },
+    } as never);
+    scanner.onModuleInit();
+    await scanner.scan();
+    expect(history).not.toHaveBeenCalled();
+  });
+
+  it('recognizes the product identifier and executable of a ChatGPT-named Codex bundle', async () => {
+    const path = bundle('/Applications/ChatGPT.app', 'ChatGPT');
+    host.output = path;
+    const scanner = new PlatformScannerService({} as never);
+    const result = await scanner.scan();
+
+    expect(result.device).toEqual({ os: 'macos', label: 'macOS', container: false });
+    expect(result.platforms['codex-desktop']).toMatchObject({
+      detected: true, running: true, cliAvailable: false, detectionSignals: ['installed', 'running'],
+    });
+    expect(result.platforms['codex-cli']?.detected).toBe(false);
+    expect(host.run.mock.calls.map(([file]) => file)).toEqual(['/bin/ps', '/usr/bin/plutil']);
+    host.output = '';
+    expect((await scanner.scan()).platforms['codex-desktop']).toMatchObject({
+      detected: true, running: false, detectionSignals: ['installed'],
+    });
+  });
+
+  it('supports a user Codex.app and a relocated app with spaces, ignoring a shared child CLI process', async () => {
+    const path = bundle(join(host.home, 'Applications/Codex.app'), 'Codex');
+    host.output = path;
+    const scanner = new PlatformScannerService({} as never);
+    expect((await scanner.scan()).platforms['codex-desktop']?.running).toBe(true);
+    host.output = bundle(join(host.home, 'My Apps/OpenAI Codex.app'), 'ChatGPT');
+    expect((await scanner.scan()).platforms['codex-desktop']?.running).toBe(true);
+    host.output = path.replace('MacOS/Codex', 'Resources/codex');
+    const stopped = await scanner.scan();
+    expect(stopped.platforms['codex-desktop']?.running).toBe(false);
+    expect(stopped.platforms['codex-cli']?.detected).toBe(false);
+  });
+
+  it('finds an installed but stopped app with spaces in its name under user Applications', async () => {
+    bundle(join(host.home, 'Applications/OpenAI Codex.app'), 'Codex');
+    const result = await new PlatformScannerService({} as never).scan();
+    expect(result.platforms['codex-desktop']).toMatchObject({ detected: true, running: false });
+  });
+
+  it('does not count ordinary ChatGPT, a name-only process or stale sessions/logs as an installation', async () => {
+    host.output = [bundle('/Applications/ChatGPT.app', 'ChatGPT', 'com.openai.chat'), 'ChatGPT', 'codex'].join('\n');
+    const config = {
+      codexSessionsPath: join(host.home, '.codex/sessions'),
+      qoderLogsPath: join(host.home, 'Library/Application Support/Qoder/logs'),
+      qoderSessionsPath: join(host.home, '.qoder/projects'),
     };
-    vi.spyOn(internals, 'commandAvailable').mockImplementation((command) => ({
-      value: command === 'qoder',
-      available: true,
-    }));
-    const result = scanner.scan();
+    for (const path of Object.values(config)) mkdirSync(path, { recursive: true });
+    writeFileSync(join(config.codexSessionsPath, 'rollout.jsonl'), '{}');
+    const result = await new PlatformScannerService(config as never, { legacyAutoStart: false } as never).scan();
+    expect(result.platforms['codex-desktop']).toMatchObject({ detected: false, running: false });
+    expect(result.platforms['qoder-quest']).toMatchObject({ detected: false, monitorConfigured: false });
+    expect(result.platforms['qoder-desktop']).toMatchObject({ detected: false, monitorConfigured: false });
+    expect(result.platforms['codex-cli']?.detected).toBe(false);
+  });
+
+  it('rejects an incomplete bundle and a different executable in the same bundle', async () => {
+    const binary = bundle('/Applications/ChatGPT.app', 'ChatGPT');
+    host.output = binary + ' Helper';
+    const scanner = new PlatformScannerService({} as never);
+    expect((await scanner.scan()).platforms['codex-desktop']?.running).toBe(false);
+    rmSync(localPath(binary));
+    host.output = binary;
+    expect((await scanner.scan()).platforms['codex-desktop']?.detected).toBe(false);
+  });
+
+  it('only reports a running Codex CLI for the exact standalone executable', async () => {
+    install(join(host.home, '.codex/bin/codex'));
+    host.output = join(host.home, '.codex/bin/codex');
+    const result = await new PlatformScannerService({} as never).scan();
+    expect(result.platforms['codex-cli']).toMatchObject({ detected: true, running: true, cliAvailable: true });
+    expect(result.platforms['codex-desktop']?.detected).toBe(false);
+  });
+
+  it('checks common GUI-excluded CLI locations without launching a CLI or accepting a directory', async () => {
+    install('/opt/homebrew/bin/codex');
+    install(join(host.home, '.local/bin/claude'));
+    install(join(host.home, '.nvm/versions/node/v22.1.2/bin/qodercli'));
+    mkdirSync(localPath('/opt/CLI tools/cursor-agent'), { recursive: true });
+    host.output = '/Applications/Hermes.app/Contents/MacOS/Hermes';
+    const result = await new PlatformScannerService({} as never).scan();
+
+    expect(result.platforms['codex-cli']?.cliAvailable).toBe(true);
+    expect(result.platforms['codex-desktop']?.detected).toBe(false);
+    expect(result.platforms['claude-cli']?.cliAvailable).toBe(true);
     expect(result.platforms['qoder-cli']?.cliAvailable).toBe(true);
     expect(result.platforms['cursor-cli']?.cliAvailable).toBe(false);
+    expect(result.platforms['hermes-cli']?.running).toBe(false);
+    expect(result.platforms['hermes-desktop']?.running).toBe(true);
+    expect(host.run.mock.calls.map(([file]) => file)).toEqual(['/bin/ps']);
   });
 
-  it('distinguishes Hermes Desktop from the same-named CLI process', () => {
-    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
-    try {
-      const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
-      const processScanner = scanner as unknown as {
-        runningProcesses: () => { value: Set<string>; available: boolean };
-        runningExecutablePaths: () => { value: Set<string>; available: boolean };
-      };
-      vi.spyOn(processScanner, 'runningProcesses').mockReturnValue({ value: new Set(['hermes.exe']), available: true });
-      vi.spyOn(processScanner, 'runningExecutablePaths').mockReturnValue({
-        value: new Set([
-          'c:\\users\\test\\appdata\\local\\hermes\\hermes-agent\\apps\\desktop\\release\\win-unpacked\\hermes.exe',
-        ]),
-        available: true,
-      });
-
-      const result = scanner.scan();
-
-      expect(result.platforms['hermes-cli']?.running).toBe(false);
-      expect(result.platforms['hermes-desktop']?.running).toBe(true);
-    } finally {
-      platform.mockRestore();
-    }
+  it('preserves Windows package, registry and process detection with a single native query', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    host.output = [
+      'path:C:\\User Profile\\Local\\hermes\\hermes-agent\\apps\\desktop\\release\\win-unpacked\\Hermes.exe',
+      'package:OpenAI.Codex', 'product:Qoder IDE (User)',
+    ].join('\r\n');
+    const result = await new PlatformScannerService({} as never).scan();
+    expect(result.platforms['hermes-cli']?.running).toBe(false);
+    expect(result.platforms['hermes-desktop']?.running).toBe(true);
+    expect(result.platforms['codex-desktop']?.detected).toBe(true);
+    expect(result.platforms['qoder-desktop']?.detected).toBe(true);
+    expect(host.run).toHaveBeenCalledTimes(1);
+    expect(host.run.mock.calls[0]?.[0]).toMatch(/powershell\.exe$/);
   });
 
-  it('scans macOS and keeps CLI/Desktop detection independent', () => {
-    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    try {
-      const scanner = new PlatformScannerService({ codexSessionsPath: '' } as never);
-      const internals = scanner as unknown as {
-        commandAvailable: (command: string) => { value: boolean; available: boolean };
-        runningProcesses: () => { value: Set<string>; available: boolean };
-        runningExecutablePaths: () => { value: Set<string>; available: boolean };
-      };
-      vi.spyOn(internals, 'commandAvailable').mockImplementation((command) => ({ value: command === 'codex', available: true }));
-      vi.spyOn(internals, 'runningProcesses').mockReturnValue({ value: new Set(['hermes']), available: true });
-      vi.spyOn(internals, 'runningExecutablePaths').mockReturnValue({
-        value: new Set(['/Applications/Hermes.app/Contents/MacOS/Hermes']),
-        available: true,
-      });
-
-      const result = scanner.scan();
-
-      expect(result.scanScope).toBe('host');
-      expect(result.scanStatus).toBe('reliable');
-      expect(result.device).toEqual({ os: 'macos', label: 'macOS', container: false });
-      expect(result.platforms['codex-cli']?.cliAvailable).toBe(true);
-      expect(result.platforms['codex-desktop']?.detected).toBe(false);
-      expect(result.platforms['hermes-cli']?.running).toBe(false);
-      expect(result.platforms['hermes-desktop']?.running).toBe(true);
-    } finally {
-      platform.mockRestore();
-    }
-  });
-
-  it('requires the Cursor hook to name the matching runtime', () => {
+  it('requires the Cursor hook to name the matching runtime', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-cursor-scan-'));
     try {
       const adapterDirectory = join(directory, 'scripts', 'hooks');
@@ -151,13 +275,13 @@ describe('PlatformScannerService', () => {
       } }));
       const scanner = new PlatformScannerService({ projectRoot: directory } as never);
       const configured = scanner as unknown as {
-        jsonHooksConfigured: (path: string, adapter: string, events: string[], required?: string) => boolean;
+        jsonHooksConfigured: (path: string, adapter: string, events: string[], required?: string) => Promise<boolean>;
       };
 
-      expect(configured.jsonHooksConfigured(
+      expect(await configured.jsonHooksConfigured(
         configPath, 'cursor_event_adapter.py', ['stop', 'postToolUseFailure'], '--runtime desktop',
       )).toBe(true);
-      expect(configured.jsonHooksConfigured(
+      expect(await configured.jsonHooksConfigured(
         configPath, 'cursor_event_adapter.py', ['stop', 'postToolUseFailure'], '--runtime cli',
       )).toBe(false);
     } finally {
@@ -165,27 +289,27 @@ describe('PlatformScannerService', () => {
     }
   });
 
-  it('requires Qoder sessions for CLI and both sessions and logs for Desktop and Quest', () => {
+  it('requires Qoder sessions for CLI and both sessions and logs for Desktop and Quest', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-qoder-scan-'));
     const logs = join(directory, 'logs');
     try {
       const scanner = new PlatformScannerService({ qoderSessionsPath: directory, qoderLogsPath: logs } as never);
       const configured = scanner as unknown as {
-        monitorConfigured: (key: string, probe: { monitorPaths: string[] }) => boolean;
+        monitorConfigured: (key: string, probe: { monitorPaths: string[] }) => Promise<boolean>;
       };
 
-      expect(configured.monitorConfigured('qoder-cli', { monitorPaths: [] })).toBe(true);
-      expect(configured.monitorConfigured('qoder-desktop', { monitorPaths: [] })).toBe(false);
-      expect(configured.monitorConfigured('qoder-quest', { monitorPaths: [] })).toBe(false);
+      expect(await configured.monitorConfigured('qoder-cli', { monitorPaths: [] })).toBe(true);
+      expect(await configured.monitorConfigured('qoder-desktop', { monitorPaths: [] })).toBe(false);
+      expect(await configured.monitorConfigured('qoder-quest', { monitorPaths: [] })).toBe(false);
       mkdirSync(logs);
-      expect(configured.monitorConfigured('qoder-desktop', { monitorPaths: [] })).toBe(true);
-      expect(configured.monitorConfigured('qoder-quest', { monitorPaths: [] })).toBe(true);
+      expect(await configured.monitorConfigured('qoder-desktop', { monitorPaths: [] })).toBe(true);
+      expect(await configured.monitorConfigured('qoder-quest', { monitorPaths: [] })).toBe(true);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it('requires the Hermes CLI hook to assert its runtime', () => {
+  it('requires the Hermes CLI hook to assert its runtime', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-hermes-scan-'));
     try {
       const adapterDirectory = join(directory, 'scripts', 'hooks');
@@ -202,18 +326,18 @@ describe('PlatformScannerService', () => {
         '',
       ].join('\n');
       const scanner = new PlatformScannerService({ projectRoot: directory } as never);
-      const configured = scanner as unknown as { hermesHooksConfigured: (path: string) => boolean };
+      const configured = scanner as unknown as { hermesHooksConfigured: (path: string) => Promise<boolean> };
 
       writeFileSync(configPath, config(' --runtime cli'));
-      expect(configured.hermesHooksConfigured(configPath)).toBe(true);
+      expect(await configured.hermesHooksConfigured(configPath)).toBe(true);
       writeFileSync(configPath, config(''));
-      expect(configured.hermesHooksConfigured(configPath)).toBe(false);
+      expect(await configured.hermesHooksConfigured(configPath)).toBe(false);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it('recognizes only transcripts with a top-level Claude Desktop entrypoint', () => {
+  it('recognizes only transcripts with a top-level Claude Desktop entrypoint', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-claude-desktop-scan-'));
     try {
       const nested = join(directory, 'project');
@@ -223,7 +347,7 @@ describe('PlatformScannerService', () => {
         claudeDesktopTranscriptsPath: directory,
       } as never);
       const configured = scanner as unknown as {
-        monitorConfigured: (key: string, probe: { monitorPaths: string[] }) => boolean;
+        monitorConfigured: (key: string, probe: { monitorPaths: string[] }) => Promise<boolean>;
       };
 
       writeFileSync(transcript, `${JSON.stringify({
@@ -231,14 +355,14 @@ describe('PlatformScannerService', () => {
         entrypoint: 'claude-code',
         message: { content: 'literal claude-desktop-3p text is not a source marker' },
       })}\n`);
-      expect(configured.monitorConfigured('claude-desktop', { monitorPaths: [] })).toBe(false);
+      expect(await configured.monitorConfigured('claude-desktop', { monitorPaths: [] })).toBe(false);
 
       writeFileSync(transcript, `${JSON.stringify({
         type: 'user',
         entrypoint: 'claude-desktop-3p',
         message: { content: 'desktop prompt' },
       })}\n`);
-      expect(configured.monitorConfigured('claude-desktop', { monitorPaths: [] })).toBe(true);
+      expect(await configured.monitorConfigured('claude-desktop', { monitorPaths: [] })).toBe(true);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

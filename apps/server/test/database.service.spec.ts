@@ -372,6 +372,56 @@ describe('DatabaseService idempotent event enrichment', () => {
     database.onModuleDestroy();
   });
 
+  it('cancels only outstanding deliveries of the previous recipient and fences late completions', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-db-'));
+    directories.push(directory);
+    const db = new DatabaseService({ dbPath: join(directory, 'monitor.db') } as AppConfigService, new ExtensionsService());
+    try {
+      const qq = 'openclaw-qq';
+      const wx = 'openclaw-weixin';
+      const now = utcNowForTest();
+      const insert = (id: string, channels = [qq]) =>
+        db.insertEvent({ ...event({}, id), source_event_id: id }, channels);
+      insert('sent');
+      insert('will-retry');
+      insert('in-flight', [qq, wx]);
+      const [sent, retry, active, other] = db.claimDueDeliveries(now);
+      expect(db.markClaimedDelivery(sent!.id, sent!.lease_token!, {
+        state: 'sent', attempts: 1, sentAt: now, nextAttemptAt: now,
+      })).toBe(true);
+      const update = { state: 'retrying', attempts: 1, nextAttemptAt: now };
+      expect(db.markClaimedDelivery(retry!.id, retry!.lease_token!, update)).toBe(true);
+      insert('pending');
+      expect(db.cancelPendingChannelDeliveries(qq)).toBe(3);
+      expect(db.cancelPendingChannelDeliveries(qq)).toBe(0);
+      expect(db.isClaimedDeliveryActive(active!.id, active!.lease_token!)).toBe(false);
+      expect(db.markClaimedDelivery(active!.id, active!.lease_token!, update)).toBe(false);
+      expect(db.isClaimedDeliveryActive(other!.id, other!.lease_token!)).toBe(true);
+      expect(db.listDeliveries().filter((item) => item.channel === qq).map((item) => item.state))
+        .toEqual(['dead', 'dead', 'dead', 'sent']);
+    } finally {
+      db.onModuleDestroy();
+    }
+  });
+
+  it('matches the other source total and still supports filtering an exact custom name', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-db-'));
+    directories.push(directory);
+    const db = new DatabaseService({ dbPath: join(directory, 'monitor.db') } as AppConfigService, new ExtensionsService());
+    try {
+      for (const client of ['codex-cli', 'missing-a', 'missing-b']) {
+        db.insertEvent({ ...event({}, client), client, source_event_id: client }, ['pushplus']);
+      }
+      expect(db.countEventsByClient().get('other')).toBe(2);
+      expect(db.listEvents(10, 'other').map((item) => item.source_event_id)).toEqual(['missing-b', 'missing-a']);
+      expect(db.listDeliveries(10, 'other')).toHaveLength(2);
+      expect(db.listEvents(10, 'missing-a')).toHaveLength(1);
+      expect(db.listDeliveries(10, 'missing-a')).toHaveLength(1);
+    } finally {
+      db.onModuleDestroy();
+    }
+  });
+
   it('claims a due delivery only once across database connections and fences stale workers', () => {
     const directory = mkdtempSync(join(tmpdir(), 'ai-monitor-db-'));
     directories.push(directory);

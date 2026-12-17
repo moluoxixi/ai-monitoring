@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put, Query } from '@nestjs/common';
 import { ChannelsService } from './channels.service';
 import { BindChannelDto } from './dto/bind-channel.dto';
 
@@ -7,18 +7,18 @@ export class ChannelsController {
   constructor(private readonly channels: ChannelsService) {}
 
   @Get()
-  getChannels() {
-    return this.channels.status();
+  getChannels(@Query('force') force?: string) {
+    return this.channels.status(force === 'true');
   }
 
   @Post(':channel/binding/start')
-  async startBinding(@Param('channel') channel: string) {
-    return this.channels.startBinding(channel);
+  async startBinding(@Param('channel') channel: string, @Query('sessionId') sessionId?: string) {
+    return this.channels.startBinding(channel, sessionId);
   }
 
   @Post(':channel/binding/wait')
-  async waitBinding(@Param('channel') channel: string) {
-    return this.channels.waitBinding(channel);
+  async waitBinding(@Param('channel') channel: string, @Query('sessionId') sessionId?: string) {
+    return this.channels.waitBinding(channel, sessionId);
   }
 
   @Put(':channel/binding')
@@ -28,8 +28,8 @@ export class ChannelsController {
 
   @Delete(':channel/binding/session')
   @HttpCode(200)
-  async cancelBinding(@Param('channel') channel: string) {
-    await this.channels.cancelBinding(channel);
+  async cancelBinding(@Param('channel') channel: string, @Query('sessionId') sessionId?: string) {
+    await this.channels.cancelBinding(channel, sessionId);
     return { ok: true, channel };
   }
 

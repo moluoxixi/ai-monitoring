@@ -108,11 +108,23 @@ The desktop process stores SQLite, bindings, settings, notification outbox and
 OpenClaw login state under the platform user-data directory. AI client session
 directories remain in their normal user locations. The default bundle includes
 OpenClaw `2026.7.1-2`, Tencent QQ plugin `2.0.1` and Weixin plugin `2.4.6`.
-The first launch prepares those plugins in the writable user-data directory and
-starts the local Gateway on `127.0.0.1:18789`; an already healthy Gateway is
-reused. QQ/Weixin credentials still require the user to scan the QR code.
+The first launch copies a relocatable plugin template into writable user data.
+Subsequent launches retain account state and repair managed plugin paths when
+the installation moves. Only a healthy monitor can be reused. The managed
+Gateway binds to `127.0.0.1:18789` and refuses an occupied port.
+Set `AIMONITOR_OPENCLAW_GATEWAY_PORT` to choose another port.
+The Gateway, health probe and CLI share a launch credential. It is generated
+in memory when no existing credential is configured. Keep it separate from
+the inbound reply token. QQ and Weixin require separate QR sign-ins.
 Set `AIMONITOR_OPENCLAW_CLI_PATH` to use an external CLI, or
 `AIMONITOR_DESKTOP_SKIP_OPENCLAW_INSTALL=1` for a monitor-only build.
 For installer-only debugging after one successful resource preparation, set
 `AIMONITOR_DESKTOP_REUSE_RESOURCES=1`; normal release builds should leave it
 unset so all embedded dependencies are rebuilt and verified.
+
+To check authenticated RPC with the pinned OpenClaw CLI, set
+`AIMONITOR_TEST_OPENCLAW_CLI` to the absolute path of `openclaw.mjs` and run
+`cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml isolated_gateway_read_only_rpc -- --ignored`
+from the project root. This opt-in test creates a disposable home, disables
+channel startup, and reads health, channel status and an empty cron list.
+It also verifies the config-only response when the client has no credential.

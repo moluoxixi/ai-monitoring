@@ -24,6 +24,9 @@ export interface ChannelStatus {
   label: string
   bound: boolean
   error: boolean
+  connected?: boolean
+  deliverable?: boolean
+  gatewayReachable?: boolean
   bindingMode: 'qr' | 'credential' | 'external' | 'none'
   message?: string
 }
@@ -43,14 +46,18 @@ export interface ChannelFormSchema {
 }
 
 export type BindingStartResult =
-  | { mode: 'qr'; qrUrl: string; message: string }
+  | { mode: 'qr'; qrUrl: string; message: string; sessionId: string }
   | { mode: 'credential'; message: string; helpUrl?: string; form?: ChannelFormSchema }
   | { mode: 'external'; message: string }
 
-export interface BindingWaitResult {
+export interface BindingResult {
   connected: boolean
   bound: boolean
   message: string
+}
+
+export interface BindingWaitResult extends BindingResult {
+  state: 'pending' | 'awaiting_context' | 'bound' | 'failed' | 'cancelled' | 'expired'
   qrUrl?: string
 }
 
@@ -83,12 +90,21 @@ export interface ExtensionCard {
   detectionSignals: string[]
 }
 
+export interface SessionSourceSummary {
+  id: string
+  enabled: boolean
+  files?: number
+  baselineAt?: number
+}
+
 export interface ExtensionPayload {
   channels: ChannelStatus[]
   extensions: ExtensionCard[]
+  sessionSources: SessionSourceSummary[]
   configurableExtensions: string[]
   visibleExtensions: string[]
   visibleEventCount: number
+  otherEventCount: number
   scanScope: 'host' | 'unsupported' | string
   scanStatus: 'reliable' | 'degraded' | 'unavailable' | string
   scannedAt: string | null

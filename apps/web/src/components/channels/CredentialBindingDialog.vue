@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Link } from '@element-plus/icons-vue'
 import { monitorApi } from '../../api/monitor'
 import type { ChannelFormField, ChannelFormSchema } from '../../types/monitor'
 
 const props = defineProps<{
-  modelValue: boolean
   channel: string
   label: string
   message: string
@@ -14,7 +13,7 @@ const props = defineProps<{
   form?: ChannelFormSchema
 }>()
 const emit = defineEmits<{
-  'update:modelValue': [value: boolean]
+  close: []
   bound: []
   failed: [message: string]
 }>()
@@ -25,24 +24,16 @@ const saving = ref(false)
 const title = computed(() => `绑定${props.label}`)
 const fields = computed(() => props.form?.fields || [])
 
-const reset = () => {
-  credential.value = ''
-  for (const key of Object.keys(values)) delete values[key]
-  for (const item of fields.value) values[item.key] = item.defaultValue || ''
-}
+for (const item of fields.value) values[item.key] = item.defaultValue || ''
 
-watch(() => props.modelValue, (open) => {
-  if (open) reset()
-})
-
-const close = (value: boolean) => {
-  if (saving.value) return
-  emit('update:modelValue', value)
+const close = () => {
+  if (!saving.value) emit('close')
 }
 
 const missingField = (): ChannelFormField | undefined => fields.value.find((item) => item.required && !values[item.key]?.trim())
 
 const submit = async () => {
+  if (saving.value) return
   const missing = missingField()
   if (missing) {
     ElMessage.warning(`请输入${missing.label}`)
@@ -58,7 +49,7 @@ const submit = async () => {
     const result = await monitorApi.bindCredential(props.channel, payload)
     if (!result.bound) throw new Error(result.message || '绑定失败')
     emit('bound')
-    emit('update:modelValue', false)
+    emit('close')
   } catch (error) {
     const message = error instanceof Error ? error.message : '绑定失败'
     emit('failed', message)
@@ -69,9 +60,9 @@ const submit = async () => {
 </script>
 
 <template>
-  <el-dialog :model-value="modelValue" :title="title" width="min(520px, calc(100vw - 28px))" @update:model-value="close">
+  <el-dialog :model-value="true" :title="title" width="min(520px, calc(100vw - 28px))" :before-close="close">
     <div class="credential-binding">
-      <p v-if="message" class="credential-message">{{ message }}</p>
+      <p class="credential-message">所有扩展共享此绑定。{{ message }}</p>
       <el-form v-if="fields.length" label-position="top" @submit.prevent="submit">
         <el-form-item v-for="item in fields" :key="item.key" :label="item.label" :required="item.required">
           <el-select
@@ -106,7 +97,7 @@ const submit = async () => {
       <el-link v-if="helpUrl" :href="helpUrl" target="_blank" :icon="Link" type="primary">打开配置说明</el-link>
     </div>
     <template #footer>
-      <el-button @click="close(false)">取消</el-button>
+      <el-button :disabled="saving" @click="close">取消</el-button>
       <el-button type="primary" :loading="saving" @click="submit">绑定</el-button>
     </template>
   </el-dialog>
