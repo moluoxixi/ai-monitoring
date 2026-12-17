@@ -7,9 +7,8 @@ import { openSessionFile, verifySessionFile } from '../session-sources/safe-file
 import { recordValue } from '../utils/event-record';
 import { cleanAnswerText, parseHeartbeatResult, sanitizeFailureMessage } from '../utils/event-text';
 import { normalizeEventTimestamp } from '../utils/event-timing';
+import { compressedHistory, InvalidCompressedHistory, readHistoryLines, readRange } from './codex-history-reader';
 
-const CHUNK = 256 * 1024;
-const MAX_LINE = 8 * 1024 * 1024;
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const identity = (stats: Stats) => [stats.dev, stats.ino, stats.birthtimeMs].join(':');
 const modified = (stats: Stats) => normalizeEventTimestamp(stats.mtimeMs);
@@ -43,22 +42,12 @@ export interface IndexedFile {
   anchor: string;
   pending?: AnswerLocation;
   oversized: boolean;
+  diagnostic?: string;
 }
 
 export const unchanged = (file: IndexedFile, stats: Stats) =>
   identity(stats) === file.parser.identity && stats.size === file.stats.size
   && stats.mtimeMs === file.stats.mtimeMs && stats.ctimeMs === file.stats.ctimeMs;
-
-const readRange = async (handle: FileHandle, start: number, length: number): Promise<Buffer> => {
-  const bytes = Buffer.allocUnsafe(length);
-  let filled = 0;
-  while (filled < length) {
-    const { bytesRead } = await handle.read(bytes, filled, length - filled, start + filled);
-    if (!bytesRead) throw new Error('会话文件已更改');
-    filled += bytesRead;
-  }
-  return bytes;
-};
 
 // Check the original owner and the last observed bytes before resuming an append.
 async function fingerprint(handle: FileHandle, size: number): Promise<string> {
@@ -68,6 +57,8 @@ async function fingerprint(handle: FileHandle, size: number): Promise<string> {
 
 function parseLine(file: IndexedFile, bytes: Buffer, offset: number): boolean {
   const parser = file.parser;
+  // The first session_meta locks ownership. No child row can become public.
+  if (parser.isSubagent) return true;
   const row = sessionRecord(bytes.toString('utf8'));
   if (!row.type) return false;
   const hadOwner = parser.ownerEstablished;
@@ -107,46 +98,34 @@ export async function indexFile(
   try {
     const stats = await handle.stat();
     if (stats.nlink !== 1) throw new Error('无法确认会话文件归属');
-    const append = previous && identity(stats) === previous.parser.identity && stats.size > previous.stats.size
+    const compressed = compressedHistory(path);
+    const append = !compressed && previous && identity(stats) === previous.parser.identity && stats.size > previous.stats.size
       && previous.anchor === await fingerprint(handle, previous.stats.size);
-    const file: IndexedFile = previous && append ? {
+    const empty = (): IndexedFile => ({
+      root, path, stats, parser: emptyFileState(identity(stats), 0),
+      timestamp: '', tasks: new Map(), anchor: '', oversized: false,
+    });
+    let file: IndexedFile = previous && append ? {
       ...previous, stats, tasks: new Map(previous.tasks),
       parser: { ...previous.parser, ownedTurnIds: new Set(previous.parser.ownedTurnIds),
         ignoredTurnIds: new Set(previous.parser.ignoredTurnIds) },
-    } : {
-      root, path, stats, parser: emptyFileState(identity(stats), 0),
-      timestamp: '', tasks: new Map(), anchor: '', oversized: false,
-    };
-    const { parser } = file;
-    const parts: Buffer[] = [];
-    // A long unfinished tool record is already known to be unusable. On
-    // append, resume searching for LF without reading its prefix again.
-    let position = append && previous && previous.stats.size - parser.offset > MAX_LINE
-      ? previous.stats.size : parser.offset;
-    while (position < stats.size) {
-      if (!current()) throw new Error('会话来源已更改');
-      const bytes = await readRange(handle, position, Math.min(CHUNK, stats.size - position));
-      let start = 0;
-      for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
-        const tail = bytes.subarray(start, end);
-        if (position + end - parser.offset > MAX_LINE) file.oversized = true;
-        else parseLine(file, parts.length ? Buffer.concat([...parts, tail]) : tail, parser.offset);
-        parts.length = 0;
-        start = end + 1;
-        parser.offset = position + start;
-      }
-      position += bytes.length;
-      if (position - parser.offset > MAX_LINE) {
-        file.oversized = true;
-        parts.length = 0;
-      } else if (start < bytes.length) parts.push(bytes.subarray(start));
+    } : empty();
+    try {
+      const result = await readHistoryLines(handle, stats.size, compressed, current,
+        (bytes, offset) => parseLine(file, bytes, offset),
+        append && previous ? { offset: previous.parser.offset, size: previous.stats.size } : undefined);
+      file.parser.offset = result.offset;
+      file.oversized ||= result.oversized;
+    } catch (error) {
+      // Even a truncated frame may have yielded valid rows. Discard all of
+      // them and remember the failed snapshot to avoid decoding it per page.
+      if (!(error instanceof InvalidCompressedHistory)) throw error;
+      file = { ...empty(), diagnostic: error.message };
     }
-    // Some archived rollouts have no final LF. Keep incomplete records for the next append.
-    if (parts.length && parseLine(file, Buffer.concat(parts), parser.offset)) parser.offset = position;
-    file.anchor = await fingerprint(handle, stats.size);
+    if (!compressed) file.anchor = await fingerprint(handle, stats.size);
     const after = await verifySessionFile(root, path, handle);
     if (!current() || after.nlink !== 1 || after.size < stats.size
-      || (after.size === stats.size && !unchanged(file, after))) throw new Error('会话文件已更改');
+      || ((compressed || after.size === stats.size) && !unchanged(file, after))) throw new Error('会话文件已更改');
     return file;
   } finally {
     await handle.close();
@@ -162,12 +141,8 @@ export async function readAnswers(
   const { root } = file;
   const handle = await openSessionFile(root, file.path);
   try {
-    for (const task of tasks) {
-      const ref = task.answer;
-      if (!ref) continue;
-      if (!current()) throw new Error('会话来源已更改');
-      const bytes = await readRange(handle, ref.offset, ref.length);
-      if (digest(bytes) !== ref.digest) throw new Error('会话内容已更改');
+    const decode = (task: IndexedTask, bytes: Buffer) => {
+      if (bytes.length !== task.answer?.length || digest(bytes) !== task.answer.digest) throw new Error('会话内容已更改');
       // Ownership (including fork boundaries) was checked during indexing. Use
       // the shared decoder for public message variants, never return raw JSON.
       const parser = emptyFileState('', 0);
@@ -178,9 +153,30 @@ export async function readAnswers(
       const { answerSource } = applyCodexSessionLine(bytes.toString('utf8'), parser);
       const heartbeat = parser.client === 'codex-desktop' && parseHeartbeatResult(answerSource);
       answers.set(task, cleanAnswerText(heartbeat ? heartbeat.message : answerSource));
+    };
+    const compressed = compressedHistory(file.path);
+    if (compressed) {
+      if (!unchanged(file, await handle.stat())) throw new Error('会话文件已更改');
+      // One sequential decode per file and page. Keep only the requested
+      // answers, never a temporary uncompressed rollout or a full text cache.
+      const wanted = tasks.filter(task => task.answer).sort((a, b) => a.answer!.offset - b.answer!.offset);
+      let next = 0;
+      await readHistoryLines(handle, file.stats.size, true, current, (bytes, offset) => {
+        while (wanted[next]?.answer?.offset === offset) decode(wanted[next++]!, bytes);
+        return true;
+      });
+      if (next !== wanted.length) throw new Error('会话内容已更改');
+    } else {
+      for (const task of tasks) {
+        const ref = task.answer;
+        if (!ref) continue;
+        if (!current()) throw new Error('会话来源已更改');
+        decode(task, await readRange(handle, ref.offset, ref.length));
+      }
     }
     const stats = await verifySessionFile(root, file.path, handle);
-    if (!current() || stats.nlink !== 1 || identity(stats) !== file.parser.identity) throw new Error('会话文件已更改');
+    if (!current() || stats.nlink !== 1 || identity(stats) !== file.parser.identity
+      || (compressed && !unchanged(file, stats))) throw new Error('会话文件已更改');
     return answers;
   } finally {
     await handle.close();

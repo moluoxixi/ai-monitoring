@@ -7,6 +7,7 @@ import type { SessionRule } from '../session-sources/session-source.types';
 import { cleanAnswerText, truncateText } from '../utils/event-text';
 import { normalizeEventTimestamp } from '../utils/event-timing';
 import { indexFile, unchanged, validId, type IndexedFile, type IndexedTask } from './codex-history-file';
+import { compressedHistory } from './codex-history-reader';
 
 export interface SessionSummary {
   thread_id: string;
@@ -33,7 +34,10 @@ function mergeTurn(prior: TaskEntry | undefined, next: TaskEntry): TaskEntry {
   if (!prior) return next;
   const [latest, earlier] = next.task.created_at > prior.task.created_at ? [next, prior] : [prior, next];
   if (latest.file.parser.client !== earlier.file.parser.client || latest.task.status !== earlier.task.status) return latest;
-  const answer = latest.task.answer ? latest : earlier;
+  // For byte-identical answers prefer random access to a plain copy.
+  const preferPlain = latest.task.answer && latest.task.answer.digest === earlier.task.answer?.digest
+    && compressedHistory(latest.file.path) && !compressedHistory(earlier.file.path);
+  const answer = latest.task.answer && !preferPlain ? latest : earlier;
   return {
     file: answer.file,
     task: {
@@ -112,7 +116,11 @@ export class CodexHistoryIndex {
       for (const entry of entries.slice(i, i + 16)) {
         const path = join(directory, entry.name);
         if (entry.isDirectory() && pattern.startsWith('**/')) await this.discover(root, path, found);
-        else if (entry.isFile() && matchesFile(this.rule, relative(root, path))) {
+        else if (entry.isFile()) {
+          // Only history accepts the compressed form of an authorized JSONL
+          // name. Use the actual path for every filesystem and identity check.
+          const name = relative(root, path);
+          if (name.length > 4096 || !matchesFile(this.rule, compressedHistory(name) ? name.slice(0, -4) : name)) continue;
           pending.push(lstat(path).then(stats => {
             if (stats.isFile() && stats.nlink === 1) found.set(path, { root, stats });
           }).catch(() => { this.diagnostic = '部分会话文件暂时无法读取'; }));
@@ -149,9 +157,9 @@ export class CodexHistoryIndex {
         this.grouped = undefined;
       }));
     }
-    if (!this.diagnostic && [...this.files.values()].some(file => file.oversized)) {
-      this.diagnostic = '已跳过超过 8 MiB 的单条记录';
-    }
+    const files = [...this.files.values()];
+    this.diagnostic ||= files.find(file => file.diagnostic)?.diagnostic ?? '';
+    if (!this.diagnostic && files.some(file => file.oversized)) this.diagnostic = '已跳过超过 8 MiB 的单条记录';
   }
 
   async view(threadId?: string): Promise<{ threads: Thread[]; indexing: boolean }> {

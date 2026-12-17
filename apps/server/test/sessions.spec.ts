@@ -5,10 +5,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChannelsService } from '../src/channels/channels.service';
 import { AppConfigService } from '../src/config/app-config.service';
 import { DatabaseService } from '../src/database/database.service';
 import * as parser from '../src/events/codex-session-parser';
+import { CodexSessionWatcherService } from '../src/events/codex-session-watcher.service';
+import type { EventIngestionService } from '../src/events/event-ingestion.service';
 import { normalizeEvent } from '../src/events/event-normalizer';
 import { ExtensionsService } from '../src/extensions/extensions.service';
 import * as files from '../src/session-sources/safe-file';
@@ -31,6 +35,7 @@ const prompt = (text: string) => ({
 const complete = (turn: string, n: number, answer = 'answer') =>
   event('task_complete', turn, { last_agent_message: answer }, n);
 const jsonl = (...rows: unknown[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+const zstd = (...rows: unknown[]) => zstdCompressSync(jsonl(...rows));
 
 describe('read-only Codex session history', () => {
   let temp: string, root: string, archive: string, path: string, other: string;
@@ -150,6 +155,155 @@ describe('read-only Codex session history', () => {
     expect(checkpoint).not.toHaveBeenCalled();
     expect(database.listEvents()).toEqual([]);
     expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('pages and searches mixed JSONL and Zstandard history without ingesting compressed records', async () => {
+    const dir = join(root, '2020', '01', '01');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(archive);
+    writeFileSync(path, jsonl(meta('plain'), complete('t', 1)));
+    writeFileSync(join(dir, 'rollout-live.jsonl.zst'), zstd(meta('live'), prompt('普通目录'), complete('t', 3, '回答')));
+    writeFileSync(join(archive, 'rollout-child.jsonl.zst'), zstd(
+      meta('child', { source: { subagent: { thread_spawn: { parent_thread_id: 'live' } } } }), complete('hidden', 5),
+    ));
+    const answer = '长'.repeat(100_000) + '跨帧结果';
+    const bytes = Buffer.from(jsonl(
+      meta('archived', { source: 'vscode' }), prompt('归档关键词'),
+      event('agent_message', 'one', { message: answer }), complete('one', 1, ''),
+      event('task_started', 'internal'), prompt('<subagent_notification>hidden</subagent_notification>'),
+      complete('internal', 4), prompt('第二题'), complete('two', 2, '结果 token=abc'),
+    ).trimEnd());
+    // Streaming writers may omit the expanded size, split UTF-8 across frames and omit the final LF.
+    const cut = bytes.indexOf('跨') + 1;
+    writeFileSync(join(archive, 'rollout-archived.jsonl.zst'), Buffer.concat([
+      zstdCompressSync(bytes.subarray(0, cut), { params: { [constants.ZSTD_c_contentSizeFlag]: 0 } }),
+      zstdCompressSync(bytes.subarray(cut)),
+    ]));
+    const checkpoint = vi.spyOn(database, 'commitSessionFile');
+    const first = await list({ limit: '2' });
+    expect(first).toMatchObject({ total: 3, diagnostic: '', has_more: true, items: [
+      { thread_id: 'live', task_count: 1 }, { thread_id: 'archived', client: 'codex-desktop', task_count: 2 },
+    ] });
+    const open = vi.spyOn(files, 'openSessionFile');
+    expect((await list({ offset: '2' })).items).toMatchObject([{ thread_id: 'plain' }]);
+    expect((await list({ q: '归档关键词' })).items).toEqual([first.items[1]]);
+    expect((await list({ q: 'LIVE' })).items).toEqual([first.items[0]]);
+    expect(open).not.toHaveBeenCalled();
+    expect((await api.detail('live', {})).items[0]?.answer_text).toBe('回答');
+    const latest = await api.detail('archived', { limit: '1' });
+    expect(latest).toMatchObject({
+      total: 2, has_more: true, items: [{ turn_id: 'two', answer_text: '结果 token=<redacted>', event_id: null }],
+    });
+    const older = await api.detail('archived', { limit: '1', offset: '1' });
+    expect(older.items[0]?.answer_text).toBe(answer.slice(-24_000));
+    expect((await api.detail('archived', {})).items).toEqual([...latest.items, ...older.items]);
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(database.listEvents()).toEqual([]);
+    expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('keeps one thread and each answer when plain and compressed copies overlap, move or switch formats', async () => {
+    const first = jsonl(meta('move'), prompt('原题'), complete('one', 1, '原回答'));
+    const both = first + jsonl(prompt('新题'), complete('two', 2, '新回答'));
+    writeFileSync(path, first);
+    expect(await list()).toMatchObject({ total: 1, items: [{ task_count: 1 }] });
+    const compressed = path + '.zst';
+    writeFileSync(compressed, zstdCompressSync(both));
+    expect(await list()).toMatchObject({ total: 1, items: [{ task_count: 2 }] });
+    rmSync(path);
+    mkdirSync(archive);
+    const moved = join(archive, 'rollout.jsonl.zst');
+    renameSync(compressed, moved);
+    const archived = await api.detail('move', {});
+    expect(archived.items).toMatchObject([
+      { turn_id: 'two', answer_text: '新回答' }, { turn_id: 'one', answer_text: '原回答' },
+    ]);
+    writeFileSync(path, both);
+    await list();
+    const open = vi.spyOn(files, 'openSessionFile');
+    expect(await api.detail('move', {})).toEqual(archived);
+    expect(open.mock.calls).toEqual([[root, path]]);
+    rmSync(moved);
+    expect(await api.detail('move', {})).toEqual(archived);
+    expect(database.listEvents()).toEqual([]);
+    expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('keeps compressed rollouts out of the live reader even when they contain current timestamps', async () => {
+    const ingest = vi.fn();
+    const watcher = new CodexSessionWatcherService(config,
+      { deliveryChannels: () => ['openclaw-qq'] } as unknown as ChannelsService,
+      { ingest } as unknown as EventIngestionService, sources, database);
+    const compressed = path + '.zst';
+    writeFileSync(path, jsonl(meta('shared'), complete('past', 1)));
+    writeFileSync(compressed, zstd(meta('shared'), complete('past', 1)));
+    watcher.onModuleInit();
+    try {
+      const now = new Date().toISOString();
+      appendFileSync(compressed, zstd({ ...complete('compressed', 2, '只读'), timestamp: now }));
+      expect((await api.detail('shared', {})).items).toMatchObject([
+        { turn_id: 'compressed', answer_text: '只读' }, { turn_id: 'past' },
+      ]);
+      const open = vi.spyOn(files, 'openSessionFile');
+      await watcher.syncFile(compressed);
+      expect(open).not.toHaveBeenCalled();
+      expect(ingest).not.toHaveBeenCalled();
+      appendFileSync(path, jsonl({ ...complete('live', 3, '新结果'), timestamp: new Date().toISOString() }));
+      await vi.waitFor(() => expect(ingest).toHaveBeenCalledOnce(), { timeout: 4_000 });
+      expect(ingest.mock.calls[0]![0].metadata.turn_id).toBe('live');
+    } finally {
+      await watcher.onModuleDestroy();
+    }
+  });
+
+  it('isolates truncated and trailing data, retrying damaged snapshots only after a change', async () => {
+    const frame = zstdCompressSync(jsonl(meta('repaired'), complete('t', 1)), {
+      params: { [constants.ZSTD_c_checksumFlag]: 1 },
+    });
+    const broken = join(root, 'rollout-truncated.jsonl.zst');
+    writeFileSync(broken, frame.subarray(0, -1));
+    writeFileSync(join(root, 'rollout-bad.jsonl.zst'), 'not a Zstandard file');
+    writeFileSync(path, jsonl(meta('plain'), complete('t', 3, '原始回答')));
+    writeFileSync(path + '.zst', Buffer.concat([
+      zstd(meta('plain'), complete('t', 4, '无效副本')), Buffer.from('invalid tail'),
+    ]));
+    writeFileSync(join(root, 'rollout-good.jsonl.zst'), zstd(meta('good'), complete('t', 2, '保留')));
+    const page = await list();
+    expect(page).toMatchObject({ total: 2, diagnostic: expect.stringContaining('压缩'), items: [
+      { thread_id: 'plain', updated_at: time(3) }, { thread_id: 'good' },
+    ] });
+    const open = vi.spyOn(files, 'openSessionFile');
+    expect(await list()).toEqual(page);
+    expect(open).not.toHaveBeenCalled();
+    expect((await api.detail('plain', {})).items[0]?.answer_text).toBe('原始回答');
+    expect((await api.detail('good', {})).items[0]?.answer_text).toBe('保留');
+    writeFileSync(broken, frame);
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['plain', 'good', 'repaired']);
+    expect(database.listDeliveries()).toEqual([]);
+  });
+
+  it('checks the JSONL name, directory grant and links before reading compressed files', async () => {
+    const selected = join(other, 'selected.jsonl.zst');
+    writeFileSync(selected, zstd(meta('allowed')));
+    writeFileSync(join(other, 'other.jsonl.zst'), zstd(meta('wrong-name')));
+    mkdirSync(join(other, 'nested'));
+    writeFileSync(join(other, 'nested', 'selected.jsonl.zst'), zstd(meta('nested')));
+    mkdirSync(archive);
+    const outside = join(archive, 'selected.jsonl.zst');
+    writeFileSync(outside, zstd(meta('private')));
+    const rootId = sources.catalog().roots.find(r => r.path === other)!.id;
+    const rule = { ...sources.get('codex')!.rule, root: other, pattern: 'selected.jsonl' };
+    sources.save({ id: 'codex', revision: 0, enabled: false, rootId, rule });
+    expect((await list()).items.map(row => row.thread_id)).toEqual(['allowed']);
+    rmSync(selected);
+    linkSync(outside, selected);
+    expect((await list()).items).toEqual([]);
+    if (process.platform !== 'win32') {
+      rmSync(selected);
+      symlinkSync(outside, selected);
+      expect((await list()).items).toEqual([]);
+    }
+    await expect(api.detail('private', {})).rejects.toThrow(NotFoundException);
   });
 
   it('follows moves between live and archive, deduplicating overlapping turns while preserving both answers', async () => {
@@ -308,10 +462,11 @@ describe('read-only Codex session history', () => {
     expect(JSON.stringify(detail)).not.toMatch(/copied|receipt|hidden|work in progress|abc/);
   });
 
-  it('continues after malformed or oversized lines, retaining multi-chunk public answers', async () => {
+  it.each(['jsonl', 'jsonl.zst'])('skips malformed or oversized rows and reads multi-chunk answers in %s', async format => {
     const answer = 'b'.repeat(300_000) + '→结果';
-    writeFileSync(path, jsonl(meta('large')) + '{broken\n' + 'x'.repeat(8 * 1024 * 1024 + 32) + '\n'
-      + jsonl(prompt('问题'), event('agent_message', 'x', { message: answer }), complete('x', 9, '')));
+    const rows = jsonl(meta('large')) + '{broken\n' + 'x'.repeat(8 * 1024 * 1024 + 32) + '\n'
+      + jsonl(prompt('问题'), event('agent_message', 'x', { message: answer }), complete('x', 9, ''));
+    writeFileSync(join(root, 'rollout.' + format), format === 'jsonl' ? rows : zstdCompressSync(rows));
     expect((await list()).diagnostic).toContain('8 MiB');
     const detail = await api.detail('large', {});
     expect(detail.items[0]?.answer_text).toBe(answer.slice(-24_000));
@@ -370,8 +525,9 @@ describe('read-only Codex session history', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it('cannot publish files read while a different directory revision becomes active', async () => {
-    writeFileSync(path, jsonl(meta('previous')));
+  it.each(['jsonl', 'jsonl.zst'])('rejects %s reads if the grant changes while opening the file', async format => {
+    const previous = meta('previous');
+    writeFileSync(join(root, 'rollout.' + format), format === 'jsonl' ? jsonl(previous) : zstd(previous));
     writeFileSync(join(other, 'live.jsonl'), jsonl(meta('current')));
     const open = files.openSessionFile;
     vi.spyOn(files, 'openSessionFile').mockImplementationOnce(async (...args) => {
