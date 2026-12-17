@@ -243,6 +243,15 @@ Relay 收到事件后先写 SQLite outbox，再由 Apprise 投递；失败会指
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
 - **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
+## v1.1.4 发布说明
+
+- 新装和升级会自动检测客户端。macOS 通过应用标识和可执行文件识别名为 ChatGPT.app 的 Codex。已配置平台和已记录来源在漏检后仍可查看。
+- 首页分开统计客户端、会话文件和新增事件。扫描和浏览历史不会导入旧对话或补发通知，原有监听进度和偏好保留。
+- 修复桌面端 OpenClaw 网关鉴权及跨机器安装时插件路径失效。QQ、微信分别显示本地绑定和连接状态，扫码失败、取消或超时后停止等待。微信首次连接需要给机器人发一条消息。
+- macOS 仍采用临时签名，未经 Apple 公证。请按芯片类型下载对应的 DMG。
+
+[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.4)
+
 ## v1.1.3 发布说明
 
 - 修复 macOS 应用签名未覆盖完整资源的问题。Apple 芯片和 Intel 版均在上传前只读挂载最终 DMG，验证应用签名及内置 Node 和 SQLite。应用采用临时签名，未经 Apple 公证。
