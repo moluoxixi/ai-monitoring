@@ -238,6 +238,14 @@ Relay 收到需要通知的新事件后，先写入 SQLite outbox，再按通道
 - **Claude Desktop**：本地 watcher 只监听 session transcript；启动时跳过已有历史，只监测后续新增消息。路径可通过 `AIMONITOR_CLAUDE_DESKTOP_TRANSCRIPTS_PATH` 覆盖。
 - **Qoder sessions/logs**：启用后读取 `~/.qoder/projects` 与 Qoder 应用数据目录下的 `logs`，路径可分别通过 `AIMONITOR_QODER_SESSIONS_PATH`、`AIMONITOR_QODER_LOGS_PATH` 覆盖；启动时读取已有文件建立上下文但不创建历史通知。
 
+## v1.1.6 发布说明
+
+- 修复 Codex 会话列表漏掉 Zstandard 压缩历史的问题。普通目录和归档目录中的 `.jsonl.zst` 均支持搜索、分页和查看回答，桌面版无需额外安装解压工具。
+- 普通文件与压缩副本按会话和回合 ID 合并。浏览历史、压缩切换和归档不会触发通知。
+- 损坏的压缩文件会单独跳过，文件变化后重试。单条记录上限仍为 8 MiB，超长记录会跳过，后续记录继续读取。
+
+[安装包下载](https://github.com/moluoxixi/ai-monitoring/releases/tag/v1.1.6)
+
 ## v1.1.5 发布说明
 
 - 首页按会话汇总授权目录中的 Codex CLI 和 Desktop 记录，支持搜索、翻页和查看任务结果。安装前的旧会话和标准归档也能浏览。
